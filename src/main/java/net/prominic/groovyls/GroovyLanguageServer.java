@@ -26,6 +26,7 @@ import org.eclipse.lsp4j.jsonrpc.Launcher;
 import org.eclipse.lsp4j.services.*;
 import org.gradle.tooling.GradleConnector;
 import org.gradle.tooling.ProjectConnection;
+import org.gradle.tooling.model.idea.IdeaContentRoot;
 import org.gradle.tooling.model.idea.IdeaDependency;
 import org.gradle.tooling.model.idea.IdeaModule;
 import org.gradle.tooling.model.idea.IdeaProject;
@@ -42,15 +43,25 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Stream;
 
 public class GroovyLanguageServer implements LanguageServer, LanguageClientAware {
 
     private static final Logger logger = LoggerFactory.getLogger(GroovyLanguageServer.class);
     private LanguageClient client;
+    private List<WorkspaceFolder> workspaceFolders;
+    private final ExecutorService gradleImportExecutor = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "gradle-import");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     public static void main(String[] args) throws IOException {
         if (args.length > 0 && "--tcp".equals(args[0])) {
@@ -74,7 +85,7 @@ public class GroovyLanguageServer implements LanguageServer, LanguageClientAware
                 startServer(in, out);
             }
         } else {
-            logger.info("Groovy Language Server starting in stdio mode.");
+            logger.info("Groovy Language Server starting in stdio mode. {}", Arrays.stream(args).map(Object::toString));
             InputStream in = System.in;
             OutputStream out = System.out;
             startServer(in, out);
@@ -114,6 +125,7 @@ public class GroovyLanguageServer implements LanguageServer, LanguageClientAware
 
     @Override
     public CompletableFuture<InitializeResult> initialize(InitializeParams params) {
+        logger.info("Initializing Groovy Language Server.");
         String rootUriString = params.getRootUri();
         if (rootUriString != null) {
             URI uri = URI.create(rootUriString);
@@ -121,25 +133,10 @@ public class GroovyLanguageServer implements LanguageServer, LanguageClientAware
             groovyServices.setWorkspaceRoot(workspaceRoot);
         }
 
-        List<WorkspaceFolder> folders = params.getWorkspaceFolders();
-        if (folders != null) {
-            for (WorkspaceFolder folder : folders) {
-                Path folderPath = Paths.get(URI.create(folder.getUri()));
-                try {
-                    List<Path> gradleProjects = discoverGradleProjects(folderPath);
-                    for (Path gradleProject : gradleProjects) {
-                        if (client != null) {
-                            client.showMessage(new MessageParams(
-                                    MessageType.Info,
-                                    "Importing Gradle project: " + gradleProject
-                            ));
-                        }
-                        importGradleProject(gradleProject);
-                    }
-                } catch (IOException e) {
-                    logger.error(e.getMessage(), e);
-                }
-            }
+        workspaceFolders = params.getWorkspaceFolders();
+        if ((workspaceFolders == null || workspaceFolders.isEmpty()) && rootUriString != null) {
+            // fall back to the root URI for clients that don't send workspace folders
+            workspaceFolders = Collections.singletonList(new WorkspaceFolder(rootUriString, rootUriString));
         }
 
         CompletionOptions completionOptions = new CompletionOptions(false, Arrays.asList("."));
@@ -162,6 +159,35 @@ public class GroovyLanguageServer implements LanguageServer, LanguageClientAware
         return CompletableFuture.completedFuture(initializeResult);
     }
 
+    @Override
+    public void initialized(InitializedParams params) {
+        // Gradle project import can take anywhere from seconds to minutes (cold daemon,
+        // dependency downloads, etc). Running it here - after the InitializeResult has
+        // already been sent - keeps the client's initialize request from hanging.
+        if (workspaceFolders == null) {
+            return;
+        }
+        gradleImportExecutor.submit(() -> {
+            for (WorkspaceFolder folder : workspaceFolders) {
+                Path folderPath = Paths.get(URI.create(folder.getUri()));
+                try {
+                    List<Path> gradleProjects = discoverGradleProjects(folderPath);
+                    for (Path gradleProject : gradleProjects) {
+                        if (client != null) {
+                            client.showMessage(new MessageParams(
+                                    MessageType.Info,
+                                    "Importing Gradle project: " + gradleProject
+                            ));
+                        }
+                        importGradleProject(gradleProject);
+                    }
+                } catch (IOException e) {
+                    logger.error("Failed to discover Gradle projects in {}", folderPath, e);
+                }
+            }
+        });
+    }
+
     public void importGradleProject(Path folderPath) {
         GradleConnector connector = GradleConnector.newConnector()
                 .forProjectDirectory(folderPath.toFile());
@@ -176,7 +202,9 @@ public class GroovyLanguageServer implements LanguageServer, LanguageClientAware
 
             IdeaProject project = connection.getModel(IdeaProject.class);
 
-            List<String> classpathList = new ArrayList<>();
+            // LinkedHashSet: multiple modules commonly share the same content roots and
+            // dependency jars, so de-dupe while keeping a stable, deterministic order.
+            Set<String> classpathList = new LinkedHashSet<>();
 
             for (IdeaModule module : project.getChildren()) {
                 // Compiler output dirs
@@ -187,7 +215,14 @@ public class GroovyLanguageServer implements LanguageServer, LanguageClientAware
                     }
                 }
 
-                classpathList.addAll(discoverClassDirs(folderPath));
+                // Each module has its own content root(s) - not the multi-project root -
+                // under which its own build/classes output lives.
+                for (IdeaContentRoot contentRoot : module.getContentRoots()) {
+                    File rootDirectory = contentRoot.getRootDirectory();
+                    if (rootDirectory != null) {
+                        classpathList.addAll(discoverClassDirs(rootDirectory.toPath()));
+                    }
+                }
 
                 for (IdeaDependency dep : module.getDependencies()) {
                     if (dep instanceof IdeaSingleEntryLibraryDependency) {
@@ -200,9 +235,15 @@ public class GroovyLanguageServer implements LanguageServer, LanguageClientAware
             }
 
             logger.info("classpathList: {}", classpathList);
-            groovyServices.updateClasspath(classpathList);
+            groovyServices.updateClasspath(new ArrayList<>(classpathList));
         } catch (Exception e) {
-            logger.error(e.getMessage(), e);
+            logger.error("Failed to import Gradle project at {}", folderPath, e);
+            if (client != null) {
+                client.showMessage(new MessageParams(
+                        MessageType.Error,
+                        "Failed to import Gradle project " + folderPath + ": " + e.getMessage()
+                ));
+            }
         }
     }
 
@@ -223,6 +264,7 @@ public class GroovyLanguageServer implements LanguageServer, LanguageClientAware
 
     @Override
     public CompletableFuture<Object> shutdown() {
+        gradleImportExecutor.shutdownNow();
         return CompletableFuture.completedFuture(new Object());
     }
 

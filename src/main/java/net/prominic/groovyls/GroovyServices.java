@@ -441,15 +441,12 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 			compilationUnit.compile(Phases.CANONICALIZATION);
 		} catch (CompilationFailedException e) {
 			// ignore
-		} catch (GroovyBugError e) {
-			System.err.println("Unexpected exception in language server when compiling Groovy.");
-			e.printStackTrace(System.err);
-		} catch (Exception e) {
+		} catch (GroovyBugError | Exception e) {
 			System.err.println("Unexpected exception in language server when compiling Groovy.");
 			e.printStackTrace(System.err);
 		}
 		Set<PublishDiagnosticsParams> diagnostics = handleErrorCollector(compilationUnit.getErrorCollector());
-		diagnostics.stream().forEach(languageClient::publishDiagnostics);
+		diagnostics.forEach(languageClient::publishDiagnostics);
 	}
 
 	private Set<PublishDiagnosticsParams> handleErrorCollector(ErrorCollector collector) {

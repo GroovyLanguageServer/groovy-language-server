@@ -1,0 +1,18 @@
+---
+name: groovy-language-server
+description: A language server for Groovy (pvangeel fork - Gradle classpath resolution).
+homepage: https://github.com/pvangeel/groovy-language-server
+licenses:
+  - Apache-2.0
+languages:
+  - Groovy
+categories:
+  - LSP
+source:
+  id: "pkg:github/pvangeel/groovy-language-server@fetch_classpath_from_gradle_configuration"
+  build:
+    run: ./gradlew --no-daemon shadowJar
+bin:
+  groovy-language-server: "java-jar:build/libs/groovy-language-server-all.jar"
+neovim:
+  lspconfig: groovyls
