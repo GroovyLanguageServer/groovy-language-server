@@ -311,6 +311,58 @@ class GroovyServicesModuleTests {
 		Assertions.assertTrue(labels.contains("fromDependency"), labels.toString());
 	}
 
+	@Test
+	void testRequestsDoNotBlockTheCallerAndCancelledRequestsAreSkipped() throws Exception {
+		java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+		java.util.concurrent.atomic.AtomicBoolean block = new java.util.concurrent.atomic.AtomicBoolean();
+		java.util.concurrent.atomic.AtomicInteger compilations = new java.util.concurrent.atomic.AtomicInteger();
+		CompilationUnitFactory factory = new CompilationUnitFactory() {
+			@Override
+			public net.prominic.groovyls.compiler.control.GroovyLSCompilationUnit create(Path workspaceRoot,
+					Path moduleRoot, net.prominic.groovyls.util.FileContentsTracker fileContentsTracker,
+					Set<URI> changedUris) {
+				compilations.incrementAndGet();
+				if (block.get()) {
+					try {
+						release.await();
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+					}
+				}
+				return super.create(workspaceRoot, moduleRoot, fileContentsTracker, changedUris);
+			}
+		};
+		factory.setOutputStateCheckIntervalMillis(0);
+		services = new GroovyServices(factory);
+		services.setCompileDebounceMillis(0);
+		services.setWorkspaceRoot(workspaceRoot);
+		services.connect(new NoOpLanguageClient());
+		String uriA = open(moduleA.resolve("src/main/groovy/a/First.groovy"), "package a\nclass First {}\n");
+		String uriB = open(moduleA.resolve("src/main/groovy/a/Second.groovy"), "package a\nclass Second {}\n");
+		Assertions.assertFalse(documentSymbols(uriB).isEmpty());
+		int before = compilations.get();
+
+		// the compilation of this change hangs until it is released
+		block.set(true);
+		change(uriB, 2, "package a\nclass Second {\n  void m() {}\n}\n");
+		// another file of the module, which a request would compile again
+		CompletableFuture<List<Either<SymbolInformation, DocumentSymbol>>> cancelled = services
+				.documentSymbol(new DocumentSymbolParams(new TextDocumentIdentifier(uriA)));
+		CompletableFuture<List<Either<SymbolInformation, DocumentSymbol>>> answered = services
+				.documentSymbol(new DocumentSymbolParams(new TextDocumentIdentifier(uriB)));
+		Assertions.assertFalse(cancelled.isDone());
+		Assertions.assertFalse(answered.isDone());
+		cancelled.cancel(true);
+		block.set(false);
+		release.countDown();
+
+		List<Either<SymbolInformation, DocumentSymbol>> symbols = answered.get(30, java.util.concurrent.TimeUnit.SECONDS);
+		Assertions.assertTrue(symbols.stream().anyMatch(symbol -> "m".equals(symbol.isLeft()
+				? symbol.getLeft().getName() : symbol.getRight().getName())), symbols.toString());
+		// only the change was compiled: the cancelled request did not run
+		Assertions.assertEquals(before + 1, compilations.get());
+	}
+
 	// --- helpers
 
 	private String open(Path file, String contents) {
