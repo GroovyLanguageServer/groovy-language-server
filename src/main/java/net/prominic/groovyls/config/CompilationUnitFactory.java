@@ -22,13 +22,19 @@ package net.prominic.groovyls.config;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.file.FileSystemNotFoundException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import org.codehaus.groovy.control.CompilerConfiguration;
@@ -39,13 +45,21 @@ import net.prominic.groovyls.compiler.control.GroovyLSCompilationUnit;
 import net.prominic.groovyls.compiler.control.io.StringReaderSourceWithURI;
 import net.prominic.groovyls.util.FileContentsTracker;
 
+/**
+ * Creates one compilation unit per module of the workspace (see
+ * {@link ModuleLocator}). All the units share the same configuration and class
+ * loader, whose classpath contains the additional classpath entries and the
+ * compiled output directories of every module of the workspace.
+ */
 public class CompilationUnitFactory implements ICompilationUnitFactory {
 	private static final String FILE_EXTENSION_GROOVY = ".groovy";
+	private static final Path NO_WORKSPACE = Paths.get("");
 
-	private GroovyLSCompilationUnit compilationUnit;
+	private Map<Path, GroovyLSCompilationUnit> compilationUnits = new HashMap<>();
 	private CompilerConfiguration config;
 	private GroovyClassLoader classLoader;
 	private List<String> additionalClasspathList;
+	private Path configWorkspaceRoot;
 
 	public CompilationUnitFactory() {
 	}
@@ -60,28 +74,37 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 	}
 
 	public void invalidateCompilationUnit() {
-		compilationUnit = null;
+		compilationUnits.clear();
 		config = null;
 		classLoader = null;
+		configWorkspaceRoot = null;
 	}
 
-	public GroovyLSCompilationUnit create(Path workspaceRoot, FileContentsTracker fileContentsTracker) {
+	public GroovyLSCompilationUnit create(Path workspaceRoot, Path moduleRoot, FileContentsTracker fileContentsTracker,
+			Set<URI> changedUris) {
+		if (config != null && !Objects.equals(configWorkspaceRoot, workspaceRoot)) {
+			invalidateCompilationUnit();
+		}
 		if (config == null) {
-			config = getConfiguration();
+			configWorkspaceRoot = workspaceRoot;
+			config = getConfiguration(workspaceRoot);
 		}
 
 		if (classLoader == null) {
 			classLoader = new GroovyClassLoader(ClassLoader.getSystemClassLoader().getParent(), config, true);
 		}
 
-		Set<URI> changedUris = fileContentsTracker.getChangedURIs();
+		Path sourceRoot = moduleRoot != null ? moduleRoot : workspaceRoot;
+		Path unitKey = sourceRoot != null ? sourceRoot : NO_WORKSPACE;
+		GroovyLSCompilationUnit compilationUnit = compilationUnits.get(unitKey);
 		if (compilationUnit == null) {
 			compilationUnit = new GroovyLSCompilationUnit(config, null, classLoader);
+			compilationUnits.put(unitKey, compilationUnit);
 			// we don't care about changed URIs if there's no compilation unit yet
 			changedUris = null;
 		} else {
 			compilationUnit.setClassLoader(classLoader);
-			final Set<URI> urisToRemove = changedUris;
+			final Set<URI> urisToRemove = changedUris != null ? changedUris : Collections.emptySet();
 			List<SourceUnit> sourcesToRemove = new ArrayList<>();
 			compilationUnit.iterator().forEachRemaining(sourceUnit -> {
 				URI uri = sourceUnit.getSource().getURI();
@@ -94,10 +117,17 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 			compilationUnit.removeSources(sourcesToRemove);
 		}
 
-		if (workspaceRoot != null) {
-			addDirectoryToCompilationUnit(workspaceRoot, compilationUnit, fileContentsTracker, changedUris);
+		if (sourceRoot != null) {
+			if (changedUris == null) {
+				addDirectoryToCompilationUnit(sourceRoot, compilationUnit, fileContentsTracker, null);
+			} else {
+				// only the changed files need to be added again: no need to
+				// walk the whole module on every change
+				addChangedFilesToCompilationUnit(sourceRoot, compilationUnit, fileContentsTracker, changedUris);
+			}
 		} else {
 			final Set<URI> urisToAdd = changedUris;
+			final GroovyLSCompilationUnit unit = compilationUnit;
 			fileContentsTracker.getOpenURIs().forEach(uri -> {
 				// if we're only tracking changes, skip all files that haven't
 				// actually changed
@@ -105,7 +135,7 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 					return;
 				}
 				String contents = fileContentsTracker.getContents(uri);
-				addOpenFileToCompilationUnit(uri, contents, compilationUnit);
+				addOpenFileToCompilationUnit(uri, contents, unit);
 			});
 		}
 
@@ -113,6 +143,10 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 	}
 
 	protected CompilerConfiguration getConfiguration() {
+		return getConfiguration(null);
+	}
+
+	protected CompilerConfiguration getConfiguration(Path workspaceRoot) {
 		CompilerConfiguration config = new CompilerConfiguration();
 
 		Map<String, Boolean> optimizationOptions = new HashMap<>();
@@ -121,6 +155,7 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 
 		List<String> classpathList = new ArrayList<>();
 		getClasspathList(classpathList);
+		getModuleOutputClasspathList(workspaceRoot, classpathList);
 		config.setClasspathList(classpathList);
 
 		return config;
@@ -157,22 +192,62 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 		}
 	}
 
+	/**
+	 * Adds the compiled output directories (target/classes, build/classes/...)
+	 * of every module of the workspace, so that a module can resolve the types
+	 * of the other modules, and the Java types of its own, without compiling
+	 * their sources.
+	 */
+	protected void getModuleOutputClasspathList(Path workspaceRoot, List<String> result) {
+		if (workspaceRoot == null) {
+			return;
+		}
+		for (Path moduleRoot : ModuleLocator.findAllModuleRoots(workspaceRoot)) {
+			for (Path outputDir : ModuleLocator.getOutputDirectories(moduleRoot)) {
+				result.add(outputDir.toString());
+			}
+		}
+	}
+
 	protected void addDirectoryToCompilationUnit(Path dirPath, GroovyLSCompilationUnit compilationUnit,
 			FileContentsTracker fileContentsTracker, Set<URI> changedUris) {
 		try {
 			if (Files.exists(dirPath)) {
-				Files.walk(dirPath).forEach((filePath) -> {
-					if (!filePath.toString().endsWith(FILE_EXTENSION_GROOVY)) {
-						return;
+				final Path rootDir = dirPath;
+				Files.walkFileTree(dirPath, new SimpleFileVisitor<Path>() {
+					@Override
+					public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+						if (dir.equals(rootDir)) {
+							return FileVisitResult.CONTINUE;
+						}
+						// build output is not source, and the sources of a
+						// nested module belong to the unit of that module
+						if (ModuleLocator.isIgnoredDirectory(dir) || ModuleLocator.isModuleRoot(dir)) {
+							return FileVisitResult.SKIP_SUBTREE;
+						}
+						return FileVisitResult.CONTINUE;
 					}
-					URI fileURI = filePath.toUri();
-					if (!fileContentsTracker.isOpen(fileURI)) {
-						File file = filePath.toFile();
-						if (file.isFile()) {
-							if (changedUris == null || changedUris.contains(fileURI)) {
-								compilationUnit.addSource(file);
+
+					@Override
+					public FileVisitResult visitFile(Path filePath, BasicFileAttributes attrs) {
+						if (!filePath.toString().endsWith(FILE_EXTENSION_GROOVY)) {
+							return FileVisitResult.CONTINUE;
+						}
+						URI fileURI = filePath.toUri();
+						if (!fileContentsTracker.isOpen(fileURI)) {
+							File file = filePath.toFile();
+							if (file.isFile()) {
+								if (changedUris == null || changedUris.contains(fileURI)) {
+									compilationUnit.addSource(file);
+								}
 							}
 						}
+						return FileVisitResult.CONTINUE;
+					}
+
+					@Override
+					public FileVisitResult visitFileFailed(Path file, IOException exc) {
+						return FileVisitResult.CONTINUE;
 					}
 				});
 			}
@@ -181,8 +256,7 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 			System.err.println("Failed to walk directory for source files: " + dirPath);
 		}
 		fileContentsTracker.getOpenURIs().forEach(uri -> {
-			Path openPath = Paths.get(uri);
-			if (!openPath.normalize().startsWith(dirPath.normalize())) {
+			if (!isInModule(dirPath, uri)) {
 				return;
 			}
 			if (changedUris != null && !changedUris.contains(uri)) {
@@ -191,6 +265,59 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 			String contents = fileContentsTracker.getContents(uri);
 			addOpenFileToCompilationUnit(uri, contents, compilationUnit);
 		});
+	}
+
+	protected void addChangedFilesToCompilationUnit(Path moduleRoot, GroovyLSCompilationUnit compilationUnit,
+			FileContentsTracker fileContentsTracker, Set<URI> changedUris) {
+		for (URI uri : changedUris) {
+			if (!isInModule(moduleRoot, uri)) {
+				continue;
+			}
+			if (fileContentsTracker.isOpen(uri)) {
+				String contents = fileContentsTracker.getContents(uri);
+				addOpenFileToCompilationUnit(uri, contents, compilationUnit);
+				continue;
+			}
+			Path filePath = Paths.get(uri);
+			if (filePath.toString().endsWith(FILE_EXTENSION_GROOVY) && Files.isRegularFile(filePath)
+					&& !isInIgnoredDirectory(moduleRoot, filePath)) {
+				compilationUnit.addSource(filePath.toFile());
+			}
+		}
+	}
+
+	/**
+	 * Returns true when the file belongs to the module: it is inside the module
+	 * root and not inside a nested module.
+	 */
+	protected boolean isInModule(Path moduleRoot, URI uri) {
+		Path path;
+		try {
+			path = Paths.get(uri).toAbsolutePath().normalize();
+		} catch (IllegalArgumentException | FileSystemNotFoundException e) {
+			return false;
+		}
+		Path root = moduleRoot.toAbsolutePath().normalize();
+		if (!path.startsWith(root)) {
+			return false;
+		}
+		for (Path dir = path.getParent(); dir != null && !dir.equals(root); dir = dir.getParent()) {
+			if (ModuleLocator.isModuleRoot(dir)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private boolean isInIgnoredDirectory(Path moduleRoot, Path filePath) {
+		Path root = moduleRoot.toAbsolutePath().normalize();
+		for (Path dir = filePath.toAbsolutePath().normalize().getParent(); dir != null
+				&& !dir.equals(root); dir = dir.getParent()) {
+			if (ModuleLocator.isIgnoredDirectory(dir)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	protected void addOpenFileToCompilationUnit(URI uri, String contents, GroovyLSCompilationUnit compilationUnit) {

@@ -29,10 +29,18 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -93,6 +101,7 @@ import io.github.classgraph.ScanResult;
 import net.prominic.groovyls.compiler.ast.ASTNodeVisitor;
 import net.prominic.groovyls.compiler.control.GroovyLSCompilationUnit;
 import net.prominic.groovyls.config.ICompilationUnitFactory;
+import net.prominic.groovyls.config.ModuleLocator;
 import net.prominic.groovyls.providers.CompletionProvider;
 import net.prominic.groovyls.providers.DefinitionProvider;
 import net.prominic.groovyls.providers.DocumentSymbolProvider;
@@ -109,25 +118,107 @@ import net.prominic.lsp.utils.Positions;
 public class GroovyServices implements TextDocumentService, WorkspaceService, LanguageClientAware {
 	private static final Pattern PATTERN_CONSTRUCTOR_CALL = Pattern.compile(".*new \\w*$");
 
+	public static final long DEFAULT_COMPILE_DEBOUNCE_MILLIS = 300;
+
+	/**
+	 * The compilation state of one module of the workspace (or of the whole
+	 * workspace, when the file does not belong to a module).
+	 */
+	private static class ModuleContext {
+		final Path root;
+		GroovyLSCompilationUnit compilationUnit;
+		ASTNodeVisitor astVisitor;
+		URI previousContext;
+		Map<URI, List<Diagnostic>> prevDiagnosticsByFile;
+
+		ModuleContext(Path root) {
+			this.root = root;
+		}
+	}
+
+	private static class PendingCompilation {
+		final URI contextURI;
+		ScheduledFuture<?> future;
+
+		PendingCompilation(URI contextURI) {
+			this.contextURI = contextURI;
+		}
+	}
+
 	private LanguageClient languageClient;
 
 	private Path workspaceRoot;
 	private ICompilationUnitFactory compilationUnitFactory;
-	private GroovyLSCompilationUnit compilationUnit;
-	private ASTNodeVisitor astVisitor;
-	private Map<URI, List<Diagnostic>> prevDiagnosticsByFile;
 	private FileContentsTracker fileContentsTracker = new FileContentsTracker();
 	private ScanResult classGraphScanResult = null;
 	private GroovyClassLoader classLoader = null;
-	private URI previousContext = null;
+
+	/**
+	 * Guards the compilation units and the AST visitors: a module is compiled
+	 * on the LSP thread or, after a debounced didChange, on the compile
+	 * executor thread.
+	 */
+	private final Object compileLock = new Object();
+	private final Map<Path, ModuleContext> moduleContexts = new HashMap<>();
+	private final Map<Path, PendingCompilation> pendingCompilations = new HashMap<>();
+	private final Map<Path, Path> moduleRootByDirectory = new ConcurrentHashMap<>();
+	private ModuleContext lastContext = null;
+	private ScheduledExecutorService compileExecutor = null;
+	private volatile long compileDebounceMillis = DEFAULT_COMPILE_DEBOUNCE_MILLIS;
 
 	public GroovyServices(ICompilationUnitFactory factory) {
 		compilationUnitFactory = factory;
 	}
 
 	public void setWorkspaceRoot(Path workspaceRoot) {
-		this.workspaceRoot = workspaceRoot;
-		createOrUpdateCompilationUnit();
+		synchronized (compileLock) {
+			cancelAllPendingCompilations();
+			this.workspaceRoot = workspaceRoot;
+			moduleContexts.clear();
+			moduleRootByDirectory.clear();
+			lastContext = null;
+			compilationUnitFactory.invalidateCompilationUnit();
+		}
+	}
+
+	/**
+	 * Sets how long a module must go without changes before it is compiled
+	 * after didChange. Zero or less compiles on every change.
+	 */
+	public void setCompileDebounceMillis(long compileDebounceMillis) {
+		this.compileDebounceMillis = compileDebounceMillis;
+	}
+
+	/**
+	 * Returns the root of the module that owns the file, which selects the
+	 * compilation unit of the file. Null when there is no workspace root.
+	 */
+	public Path getModuleRoot(URI uri) {
+		if (workspaceRoot == null) {
+			return null;
+		}
+		final Path filePath;
+		try {
+			filePath = Paths.get(uri);
+		} catch (Exception e) {
+			return workspaceRoot;
+		}
+		Path dir = filePath.getParent();
+		if (dir == null) {
+			return workspaceRoot;
+		}
+		final Path root = workspaceRoot;
+		return moduleRootByDirectory.computeIfAbsent(dir, key -> ModuleLocator.findModuleRoot(root, filePath));
+	}
+
+	/**
+	 * Returns true when a debounced compilation of the module that owns the
+	 * file is waiting to run.
+	 */
+	public boolean hasPendingCompilation(URI uri) {
+		synchronized (compileLock) {
+			return pendingCompilations.containsKey(getModuleRoot(uri));
+		}
 	}
 
 	@Override
@@ -141,21 +232,27 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 	public void didOpen(DidOpenTextDocumentParams params) {
 		fileContentsTracker.didOpen(params);
 		URI uri = URI.create(params.getTextDocument().getUri());
-		compileAndVisitAST(uri);
+		synchronized (compileLock) {
+			ModuleContext context = getModuleContext(uri);
+			cancelPendingCompilation(context.root);
+			compileAndVisitAST(context, uri);
+		}
 	}
 
 	@Override
 	public void didChange(DidChangeTextDocumentParams params) {
+		// the change is recorded immediately, but the module is compiled only
+		// when the changes stop, or earlier if a request needs its AST
 		fileContentsTracker.didChange(params);
 		URI uri = URI.create(params.getTextDocument().getUri());
-		compileAndVisitAST(uri);
+		scheduleCompilation(uri);
 	}
 
 	@Override
 	public void didClose(DidCloseTextDocumentParams params) {
 		fileContentsTracker.didClose(params);
 		URI uri = URI.create(params.getTextDocument().getUri());
-		compileAndVisitAST(uri);
+		scheduleCompilation(uri);
 	}
 
 	@Override
@@ -165,15 +262,40 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 
 	@Override
 	public void didChangeWatchedFiles(DidChangeWatchedFilesParams params) {
-		boolean isSameUnit = createOrUpdateCompilationUnit();
 		Set<URI> urisWithChanges = params.getChanges().stream().map(fileEvent -> URI.create(fileEvent.getUri()))
 				.collect(Collectors.toSet());
-		compile();
-		if (isSameUnit) {
-			visitAST(urisWithChanges);
-		} else {
-			visitAST();
+		synchronized (compileLock) {
+			if (urisWithChanges.stream().anyMatch(GroovyServices::isBuildFile)) {
+				// modules, or their output folders, may have changed
+				moduleRootByDirectory.clear();
+				compilationUnitFactory.invalidateCompilationUnit();
+				rebuildAllModuleContexts();
+				return;
+			}
+			Set<Path> affectedModules = new HashSet<>();
+			for (URI uri : urisWithChanges) {
+				Path moduleRoot = getModuleRoot(uri);
+				ModuleContext context = moduleContexts.get(moduleRoot);
+				// a module that was never compiled will see the change when
+				// its compilation unit is created
+				if (context == null || context.compilationUnit == null) {
+					continue;
+				}
+				fileContentsTracker.forceChanged(uri);
+				affectedModules.add(moduleRoot);
+			}
+			for (Path moduleRoot : affectedModules) {
+				ModuleContext context = moduleContexts.get(moduleRoot);
+				cancelPendingCompilation(moduleRoot);
+				compileAndVisitAST(context, context.previousContext);
+			}
 		}
+	}
+
+	private static boolean isBuildFile(URI uri) {
+		String path = uri.getPath();
+		return path != null && (path.endsWith("/pom.xml") || path.endsWith("/build.gradle")
+				|| path.endsWith("/build.gradle.kts"));
 	}
 
 	@Override
@@ -198,13 +320,11 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 			}
 		}
 
-		if (!classpathList.equals(compilationUnitFactory.getAdditionalClasspathList())) {
-			compilationUnitFactory.setAdditionalClasspathList(classpathList);
-
-			createOrUpdateCompilationUnit();
-			compile();
-			visitAST();
-			previousContext = null;
+		synchronized (compileLock) {
+			if (!classpathList.equals(compilationUnitFactory.getAdditionalClasspathList())) {
+				compilationUnitFactory.setAdditionalClasspathList(classpathList);
+				rebuildAllModuleContexts();
+			}
 		}
 	}
 
@@ -213,10 +333,12 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 	@Override
 	public CompletableFuture<Hover> hover(HoverParams params) {
 		URI uri = URI.create(params.getTextDocument().getUri());
-		recompileIfContextChanged(uri);
+		synchronized (compileLock) {
+			ModuleContext context = prepareForRequest(uri);
 
-		HoverProvider provider = new HoverProvider(astVisitor);
-		return provider.provideHover(params.getTextDocument(), params.getPosition());
+			HoverProvider provider = new HoverProvider(context.astVisitor);
+			return withFallback(() -> provider.provideHover(params.getTextDocument(), params.getPosition()), null);
+		}
 	}
 
 	@Override
@@ -225,63 +347,72 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 		Position position = params.getPosition();
 		URI uri = URI.create(textDocument.getUri());
 
-		recompileIfContextChanged(uri);
+		synchronized (compileLock) {
+			ModuleContext context = prepareForRequest(uri);
 
-		String originalSource = null;
-		ASTNode offsetNode = astVisitor.getNodeAtLineAndColumn(uri, position.getLine(), position.getCharacter());
-		if (offsetNode == null) {
-			originalSource = fileContentsTracker.getContents(uri);
-			VersionedTextDocumentIdentifier versionedTextDocument = new VersionedTextDocumentIdentifier(
-					textDocument.getUri(), 1);
-			int offset = Positions.getOffset(originalSource, position);
-			String lineBeforeOffset = originalSource.substring(offset - position.getCharacter(), offset);
-			Matcher matcher = PATTERN_CONSTRUCTOR_CALL.matcher(lineBeforeOffset);
-			TextDocumentContentChangeEvent changeEvent = null;
-			if (matcher.matches()) {
-				changeEvent = new TextDocumentContentChangeEvent(new Range(position, position), 0, "a()");
-			} else {
-				changeEvent = new TextDocumentContentChangeEvent(new Range(position, position), 0, "a");
-			}
-			DidChangeTextDocumentParams didChangeParams = new DidChangeTextDocumentParams(versionedTextDocument,
-					Collections.singletonList(changeEvent));
-			// if the offset node is null, there is probably a syntax error.
-			// a completion request is usually triggered by the . character, and
-			// if there is no property name after the dot, it will cause a syntax
-			// error.
-			// this hack adds a placeholder property name in the hopes that it
-			// will correctly create a PropertyExpression to use for completion.
-			// we'll restore the original text after we're done handling the
-			// completion request.
-			didChange(didChangeParams);
-		}
-
-		CompletableFuture<Either<List<CompletionItem>, CompletionList>> result = null;
-		try {
-			CompletionProvider provider = new CompletionProvider(astVisitor, classGraphScanResult);
-			result = provider.provideCompletion(params.getTextDocument(), params.getPosition(), params.getContext());
-		} finally {
-			if (originalSource != null) {
+			String originalSource = null;
+			ASTNode offsetNode = context.astVisitor.getNodeAtLineAndColumn(uri, position.getLine(),
+					position.getCharacter());
+			if (offsetNode == null) {
+				originalSource = fileContentsTracker.getContents(uri);
 				VersionedTextDocumentIdentifier versionedTextDocument = new VersionedTextDocumentIdentifier(
 						textDocument.getUri(), 1);
-				TextDocumentContentChangeEvent changeEvent = new TextDocumentContentChangeEvent(null, 0,
-						originalSource);
+				int offset = Positions.getOffset(originalSource, position);
+				String lineBeforeOffset = originalSource.substring(offset - position.getCharacter(), offset);
+				Matcher matcher = PATTERN_CONSTRUCTOR_CALL.matcher(lineBeforeOffset);
+				TextDocumentContentChangeEvent changeEvent = null;
+				if (matcher.matches()) {
+					changeEvent = new TextDocumentContentChangeEvent(new Range(position, position), 0, "a()");
+				} else {
+					changeEvent = new TextDocumentContentChangeEvent(new Range(position, position), 0, "a");
+				}
 				DidChangeTextDocumentParams didChangeParams = new DidChangeTextDocumentParams(versionedTextDocument,
 						Collections.singletonList(changeEvent));
-				didChange(didChangeParams);
+				// if the offset node is null, there is probably a syntax error.
+				// a completion request is usually triggered by the . character, and
+				// if there is no property name after the dot, it will cause a syntax
+				// error.
+				// this hack adds a placeholder property name in the hopes that it
+				// will correctly create a PropertyExpression to use for completion.
+				// we'll restore the original text after we're done handling the
+				// completion request.
+				changeAndCompileNow(context, didChangeParams);
 			}
-		}
 
-		return result;
+			CompletableFuture<Either<List<CompletionItem>, CompletionList>> result = null;
+			try {
+				CompletionProvider provider = new CompletionProvider(context.astVisitor, classGraphScanResult);
+				result = withFallback(() -> provider.provideCompletion(params.getTextDocument(), params.getPosition(),
+						params.getContext()), Either.forLeft(Collections.emptyList()));
+			} finally {
+				if (originalSource != null) {
+					VersionedTextDocumentIdentifier versionedTextDocument = new VersionedTextDocumentIdentifier(
+							textDocument.getUri(), 1);
+					TextDocumentContentChangeEvent changeEvent = new TextDocumentContentChangeEvent(null, 0,
+							originalSource);
+					DidChangeTextDocumentParams didChangeParams = new DidChangeTextDocumentParams(
+							versionedTextDocument, Collections.singletonList(changeEvent));
+					// restoring the original text does not need to block the
+					// response: the next request flushes it if needed
+					didChange(didChangeParams);
+				}
+			}
+
+			return result;
+		}
 	}
 
 	@Override
 	public CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> definition(
 			DefinitionParams params) {
 		URI uri = URI.create(params.getTextDocument().getUri());
-		recompileIfContextChanged(uri);
+		synchronized (compileLock) {
+			ModuleContext context = prepareForRequest(uri);
 
-		DefinitionProvider provider = new DefinitionProvider(astVisitor);
-		return provider.provideDefinition(params.getTextDocument(), params.getPosition());
+			DefinitionProvider provider = new DefinitionProvider(context.astVisitor);
+			return withFallback(() -> provider.provideDefinition(params.getTextDocument(), params.getPosition()),
+					Either.forLeft(Collections.emptyList()));
+		}
 	}
 
 	@Override
@@ -290,41 +421,45 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 		Position position = params.getPosition();
 		URI uri = URI.create(textDocument.getUri());
 
-		recompileIfContextChanged(uri);
+		synchronized (compileLock) {
+			ModuleContext context = prepareForRequest(uri);
 
-		String originalSource = null;
-		ASTNode offsetNode = astVisitor.getNodeAtLineAndColumn(uri, position.getLine(), position.getCharacter());
-		if (offsetNode == null) {
-			originalSource = fileContentsTracker.getContents(uri);
-			VersionedTextDocumentIdentifier versionedTextDocument = new VersionedTextDocumentIdentifier(
-					textDocument.getUri(), 1);
-			TextDocumentContentChangeEvent changeEvent = new TextDocumentContentChangeEvent(
-					new Range(position, position), 0, ")");
-			DidChangeTextDocumentParams didChangeParams = new DidChangeTextDocumentParams(versionedTextDocument,
-					Collections.singletonList(changeEvent));
-			// if the offset node is null, there is probably a syntax error.
-			// a signature help request is usually triggered by the ( character,
-			// and if there is no matching ), it will cause a syntax error.
-			// this hack adds a placeholder ) character in the hopes that it
-			// will correctly create a ArgumentListExpression to use for
-			// signature help.
-			// we'll restore the original text after we're done handling the
-			// signature help request.
-			didChange(didChangeParams);
-		}
-
-		try {
-			SignatureHelpProvider provider = new SignatureHelpProvider(astVisitor);
-			return provider.provideSignatureHelp(params.getTextDocument(), params.getPosition());
-		} finally {
-			if (originalSource != null) {
+			String originalSource = null;
+			ASTNode offsetNode = context.astVisitor.getNodeAtLineAndColumn(uri, position.getLine(),
+					position.getCharacter());
+			if (offsetNode == null) {
+				originalSource = fileContentsTracker.getContents(uri);
 				VersionedTextDocumentIdentifier versionedTextDocument = new VersionedTextDocumentIdentifier(
 						textDocument.getUri(), 1);
-				TextDocumentContentChangeEvent changeEvent = new TextDocumentContentChangeEvent(null, 0,
-						originalSource);
+				TextDocumentContentChangeEvent changeEvent = new TextDocumentContentChangeEvent(
+						new Range(position, position), 0, ")");
 				DidChangeTextDocumentParams didChangeParams = new DidChangeTextDocumentParams(versionedTextDocument,
 						Collections.singletonList(changeEvent));
-				didChange(didChangeParams);
+				// if the offset node is null, there is probably a syntax error.
+				// a signature help request is usually triggered by the ( character,
+				// and if there is no matching ), it will cause a syntax error.
+				// this hack adds a placeholder ) character in the hopes that it
+				// will correctly create a ArgumentListExpression to use for
+				// signature help.
+				// we'll restore the original text after we're done handling the
+				// signature help request.
+				changeAndCompileNow(context, didChangeParams);
+			}
+
+			try {
+				SignatureHelpProvider provider = new SignatureHelpProvider(context.astVisitor);
+				return withFallback(() -> provider.provideSignatureHelp(params.getTextDocument(), params.getPosition()),
+						new SignatureHelp(Collections.emptyList(), -1, -1));
+			} finally {
+				if (originalSource != null) {
+					VersionedTextDocumentIdentifier versionedTextDocument = new VersionedTextDocumentIdentifier(
+							textDocument.getUri(), 1);
+					TextDocumentContentChangeEvent changeEvent = new TextDocumentContentChangeEvent(null, 0,
+							originalSource);
+					DidChangeTextDocumentParams didChangeParams = new DidChangeTextDocumentParams(
+							versionedTextDocument, Collections.singletonList(changeEvent));
+					didChange(didChangeParams);
+				}
 			}
 		}
 	}
@@ -333,68 +468,232 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 	public CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> typeDefinition(
 			TypeDefinitionParams params) {
 		URI uri = URI.create(params.getTextDocument().getUri());
-		recompileIfContextChanged(uri);
+		synchronized (compileLock) {
+			ModuleContext context = prepareForRequest(uri);
 
-		TypeDefinitionProvider provider = new TypeDefinitionProvider(astVisitor);
-		return provider.provideTypeDefinition(params.getTextDocument(), params.getPosition());
+			TypeDefinitionProvider provider = new TypeDefinitionProvider(context.astVisitor);
+			return withFallback(
+					() -> provider.provideTypeDefinition(params.getTextDocument(), params.getPosition()),
+					Either.forLeft(Collections.emptyList()));
+		}
 	}
 
 	@Override
 	public CompletableFuture<List<? extends Location>> references(ReferenceParams params) {
 		URI uri = URI.create(params.getTextDocument().getUri());
-		recompileIfContextChanged(uri);
+		synchronized (compileLock) {
+			ModuleContext context = prepareForRequest(uri);
 
-		ReferenceProvider provider = new ReferenceProvider(astVisitor);
-		return provider.provideReferences(params.getTextDocument(), params.getPosition());
+			ReferenceProvider provider = new ReferenceProvider(context.astVisitor);
+			return withFallback(() -> provider.provideReferences(params.getTextDocument(), params.getPosition()),
+					Collections.emptyList());
+		}
 	}
 
 	@Override
 	public CompletableFuture<List<Either<SymbolInformation, DocumentSymbol>>> documentSymbol(
 			DocumentSymbolParams params) {
 		URI uri = URI.create(params.getTextDocument().getUri());
-		recompileIfContextChanged(uri);
+		synchronized (compileLock) {
+			ModuleContext context = prepareForRequest(uri);
 
-		DocumentSymbolProvider provider = new DocumentSymbolProvider(astVisitor);
-		return provider.provideDocumentSymbols(params.getTextDocument());
+			DocumentSymbolProvider provider = new DocumentSymbolProvider(context.astVisitor);
+			return provider.provideDocumentSymbols(params.getTextDocument());
+		}
 	}
 
 	@Override
 	public CompletableFuture<List<? extends SymbolInformation>> symbol(WorkspaceSymbolParams params) {
-		WorkspaceSymbolProvider provider = new WorkspaceSymbolProvider(astVisitor);
-		return provider.provideWorkspaceSymbols(params.getQuery());
+		synchronized (compileLock) {
+			// workspace symbols are limited to the module of the last file
+			// that was compiled
+			ModuleContext context = lastContext;
+			if (context != null && context.root != null && pendingCompilations.containsKey(context.root)) {
+				cancelPendingCompilation(context.root);
+				compileAndVisitAST(context, context.previousContext);
+			}
+			if (context == null || context.astVisitor == null) {
+				return CompletableFuture.completedFuture(Collections.emptyList());
+			}
+			WorkspaceSymbolProvider provider = new WorkspaceSymbolProvider(context.astVisitor);
+			return provider.provideWorkspaceSymbols(params.getQuery());
+		}
 	}
 
 	@Override
 	public CompletableFuture<WorkspaceEdit> rename(RenameParams params) {
 		URI uri = URI.create(params.getTextDocument().getUri());
-		recompileIfContextChanged(uri);
+		synchronized (compileLock) {
+			ModuleContext context = prepareForRequest(uri);
 
-		RenameProvider provider = new RenameProvider(astVisitor, fileContentsTracker);
-		return provider.provideRename(params);
+			RenameProvider provider = new RenameProvider(context.astVisitor, fileContentsTracker);
+			return provider.provideRename(params);
+		}
 	}
 
 	// --- INTERNAL
 
-	private void visitAST() {
-		if (compilationUnit == null) {
-			return;
+	/**
+	 * Types on the classpath are loaded lazily, and a type whose own
+	 * dependencies are missing from the classpath fails with
+	 * NoClassDefFoundError only when a request looks at it. Answer with an
+	 * empty result instead of an error.
+	 */
+	private static <T> CompletableFuture<T> withFallback(Supplier<CompletableFuture<T>> request, T fallback) {
+		try {
+			return request.get();
+		} catch (NoClassDefFoundError e) {
+			System.err.println("Missing class on the classpath: " + e.getMessage());
+			return CompletableFuture.completedFuture(fallback);
 		}
-		astVisitor = new ASTNodeVisitor();
-		astVisitor.visitCompilationUnit(compilationUnit);
 	}
 
-	private void visitAST(Set<URI> uris) {
-		if (astVisitor == null) {
-			visitAST();
-			return;
-		}
-		if (compilationUnit == null) {
-			return;
-		}
-		astVisitor.visitCompilationUnit(compilationUnit, uris);
+	private ModuleContext getModuleContext(URI uri) {
+		Path moduleRoot = getModuleRoot(uri);
+		return moduleContexts.computeIfAbsent(moduleRoot, ModuleContext::new);
 	}
 
-	private boolean createOrUpdateCompilationUnit() {
+	/**
+	 * Makes sure that the AST of the module that owns the file is up to date
+	 * before a request uses it: runs now a pending debounced compilation of the
+	 * module, if any. Must be called while holding the compile lock.
+	 */
+	private ModuleContext prepareForRequest(URI uri) {
+		ModuleContext context = getModuleContext(uri);
+		boolean outOfDate = cancelPendingCompilation(context.root) || context.compilationUnit == null
+				|| context.astVisitor == null;
+		if (context.previousContext != null && !context.previousContext.equals(uri)) {
+			// the request is about another file of the module than the last
+			// compilation: recompile it so that its AST is complete
+			fileContentsTracker.forceChanged(uri);
+			outOfDate = true;
+		}
+		if (outOfDate) {
+			compileAndVisitAST(context, uri);
+		}
+		return context;
+	}
+
+	/**
+	 * Applies a change and compiles the module right away, for the temporary
+	 * edits that completion and signature help make.
+	 */
+	private void changeAndCompileNow(ModuleContext context, DidChangeTextDocumentParams params) {
+		fileContentsTracker.didChange(params);
+		URI uri = URI.create(params.getTextDocument().getUri());
+		cancelPendingCompilation(context.root);
+		compileAndVisitAST(context, uri);
+	}
+
+	private void scheduleCompilation(URI uri) {
+		synchronized (compileLock) {
+			ModuleContext context = getModuleContext(uri);
+			cancelPendingCompilation(context.root);
+			long delay = compileDebounceMillis;
+			if (delay <= 0) {
+				compileAndVisitAST(context, uri);
+				return;
+			}
+			final Path moduleRoot = context.root;
+			final PendingCompilation pending = new PendingCompilation(uri);
+			pendingCompilations.put(moduleRoot, pending);
+			// the task cannot run before the lock is released, so the future
+			// is always assigned before the task looks at it
+			pending.future = getCompileExecutor().schedule(() -> runPendingCompilation(moduleRoot, pending), delay,
+					TimeUnit.MILLISECONDS);
+		}
+	}
+
+	private void runPendingCompilation(Path moduleRoot, PendingCompilation pending) {
+		synchronized (compileLock) {
+			// a request, or a newer change, may have taken over this
+			// compilation while this task was waiting for the lock
+			if (pendingCompilations.get(moduleRoot) != pending) {
+				return;
+			}
+			pendingCompilations.remove(moduleRoot);
+			try {
+				ModuleContext context = moduleContexts.computeIfAbsent(moduleRoot, ModuleContext::new);
+				compileAndVisitAST(context, pending.contextURI);
+			} catch (Throwable e) {
+				System.err.println("Unexpected exception in language server when compiling Groovy.");
+				e.printStackTrace(System.err);
+			}
+		}
+	}
+
+	/**
+	 * Cancels the pending debounced compilation of a module. Returns true if
+	 * there was one, which means that the AST of the module is out of date.
+	 */
+	private boolean cancelPendingCompilation(Path moduleRoot) {
+		PendingCompilation pending = pendingCompilations.remove(moduleRoot);
+		if (pending == null) {
+			return false;
+		}
+		if (pending.future != null) {
+			pending.future.cancel(false);
+		}
+		return true;
+	}
+
+	private void cancelAllPendingCompilations() {
+		for (PendingCompilation pending : pendingCompilations.values()) {
+			if (pending.future != null) {
+				pending.future.cancel(false);
+			}
+		}
+		pendingCompilations.clear();
+	}
+
+	private ScheduledExecutorService getCompileExecutor() {
+		if (compileExecutor == null) {
+			compileExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
+				Thread thread = new Thread(runnable, "groovyls-compile");
+				thread.setDaemon(true);
+				return thread;
+			});
+		}
+		return compileExecutor;
+	}
+
+	/**
+	 * Recreates the compilation units of the modules that were already
+	 * compiled, after the classpath or the modules changed.
+	 */
+	private void rebuildAllModuleContexts() {
+		cancelAllPendingCompilations();
+		for (ModuleContext context : moduleContexts.values()) {
+			context.compilationUnit = null;
+			context.astVisitor = null;
+		}
+		for (ModuleContext context : new ArrayList<>(moduleContexts.values())) {
+			compileAndVisitAST(context, context.previousContext);
+			context.previousContext = null;
+		}
+	}
+
+	private void visitAST(ModuleContext context) {
+		if (context.compilationUnit == null) {
+			return;
+		}
+		context.astVisitor = new ASTNodeVisitor();
+		context.astVisitor.visitCompilationUnit(context.compilationUnit);
+	}
+
+	private void visitAST(ModuleContext context, Set<URI> uris) {
+		if (context.astVisitor == null) {
+			visitAST(context);
+			return;
+		}
+		if (context.compilationUnit == null) {
+			return;
+		}
+		context.astVisitor.visitCompilationUnit(context.compilationUnit, uris);
+	}
+
+	private boolean createOrUpdateCompilationUnit(ModuleContext context, Set<URI> changedUris) {
+		GroovyLSCompilationUnit compilationUnit = context.compilationUnit;
 		if (compilationUnit != null) {
 			File targetDirectory = compilationUnit.getConfiguration().getTargetDirectory();
 			if (targetDirectory != null && targetDirectory.exists()) {
@@ -403,15 +702,16 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 							.forEach(File::delete);
 				} catch (IOException e) {
 					System.err.println("Failed to delete target directory: " + targetDirectory.getAbsolutePath());
-					compilationUnit = null;
+					context.compilationUnit = null;
 					return false;
 				}
 			}
 		}
 
 		GroovyLSCompilationUnit oldCompilationUnit = compilationUnit;
-		compilationUnit = compilationUnitFactory.create(workspaceRoot, fileContentsTracker);
-		fileContentsTracker.resetChangedFiles();
+		compilationUnit = compilationUnitFactory.create(workspaceRoot, context.root, fileContentsTracker,
+				changedUris);
+		context.compilationUnit = compilationUnit;
 
 		if (compilationUnit != null) {
 			File targetDirectory = compilationUnit.getConfiguration().getTargetDirectory();
@@ -437,27 +737,31 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 		return compilationUnit != null && compilationUnit.equals(oldCompilationUnit);
 	}
 
-	protected void recompileIfContextChanged(URI newContext) {
-		if (previousContext == null || previousContext.equals(newContext)) {
-			return;
-		}
-		fileContentsTracker.forceChanged(newContext);
-		compileAndVisitAST(newContext);
-	}
-
-	private void compileAndVisitAST(URI contextURI) {
-		Set<URI> uris = Collections.singleton(contextURI);
-		boolean isSameUnit = createOrUpdateCompilationUnit();
-		compile();
+	/**
+	 * Compiles the module with the changes recorded for its files, and updates
+	 * its AST. Must be called while holding the compile lock.
+	 */
+	private void compileAndVisitAST(ModuleContext context, URI contextURI) {
+		final Path moduleRoot = context.root;
+		Set<URI> changedUris = fileContentsTracker
+				.drainChangedURIs(uri -> Objects.equals(getModuleRoot(uri), moduleRoot));
+		boolean isSameUnit = createOrUpdateCompilationUnit(context, changedUris);
+		compile(context);
 		if (isSameUnit) {
-			visitAST(uris);
+			Set<URI> uris = new HashSet<>(changedUris);
+			if (contextURI != null) {
+				uris.add(contextURI);
+			}
+			visitAST(context, uris);
 		} else {
-			visitAST();
+			visitAST(context);
 		}
-		previousContext = contextURI;
+		context.previousContext = contextURI;
+		lastContext = context;
 	}
 
-	private void compile() {
+	private void compile(ModuleContext context) {
+		GroovyLSCompilationUnit compilationUnit = context.compilationUnit;
 		if (compilationUnit == null) {
 			return;
 		}
@@ -474,12 +778,18 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 		} catch (Exception e) {
 			System.err.println("Unexpected exception in language server when compiling Groovy.");
 			e.printStackTrace(System.err);
+		} catch (LinkageError e) {
+			// a class on the classpath depends on a class that is missing
+			System.err.println("Missing class on the classpath when compiling Groovy: " + e);
 		}
-		Set<PublishDiagnosticsParams> diagnostics = handleErrorCollector(compilationUnit.getErrorCollector());
-		diagnostics.stream().forEach(languageClient::publishDiagnostics);
+		Set<PublishDiagnosticsParams> diagnostics = handleErrorCollector(context,
+				compilationUnit.getErrorCollector());
+		if (languageClient != null) {
+			diagnostics.stream().forEach(languageClient::publishDiagnostics);
+		}
 	}
 
-	private Set<PublishDiagnosticsParams> handleErrorCollector(ErrorCollector collector) {
+	private Set<PublishDiagnosticsParams> handleErrorCollector(ModuleContext context, ErrorCollector collector) {
 		Map<URI, List<Diagnostic>> diagnosticsByFile = new HashMap<>();
 
 		List<? extends Message> errors = collector.getErrors();
@@ -507,8 +817,8 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 				.map(entry -> new PublishDiagnosticsParams(entry.getKey().toString(), entry.getValue()))
 				.collect(Collectors.toSet());
 
-		if (prevDiagnosticsByFile != null) {
-			for (URI key : prevDiagnosticsByFile.keySet()) {
+		if (context.prevDiagnosticsByFile != null) {
+			for (URI key : context.prevDiagnosticsByFile.keySet()) {
 				if (!diagnosticsByFile.containsKey(key)) {
 					// send an empty list of diagnostics for files that had
 					// diagnostics previously or they won't be cleared
@@ -516,7 +826,7 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 				}
 			}
 		}
-		prevDiagnosticsByFile = diagnosticsByFile;
+		context.prevDiagnosticsByFile = diagnosticsByFile;
 		return result;
 	}
 }
