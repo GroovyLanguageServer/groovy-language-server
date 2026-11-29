@@ -13,8 +13,11 @@
 ////////////////////////////////////////////////////////////////////////////////
 package net.prominic.groovyls.compiler.control;
 
+import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Function;
+import java.util.stream.Stream;
 
 import org.codehaus.groovy.ast.ClassHelper;
 import org.codehaus.groovy.ast.ClassNode;
@@ -47,12 +50,60 @@ public class LenientClassNodeResolver extends ClassNodeResolver {
 		return new LookupResult(null, placeholder);
 	}
 
+	/**
+	 * The bytecode reader calls resolveName() directly, so its frame is among
+	 * the first few. Looking at only those keeps the check cheap: the compiler
+	 * misses many names while resolving source code.
+	 */
 	private static boolean isCalledByDecompiler() {
-		for (StackTraceElement element : new Throwable().getStackTrace()) {
-			if (element.getClassName().startsWith(DECOMPILER_PACKAGE)) {
+		if (STACK_WALKER != null) {
+			try {
+				return (Boolean) STACK_WALKER_WALK.invoke(STACK_WALKER, WALK_FUNCTION);
+			} catch (ReflectiveOperationException | RuntimeException e) {
+				// fall back to the stack trace
+			}
+		}
+		StackTraceElement[] elements = new Throwable().getStackTrace();
+		for (int i = 0; i < elements.length && i < MAX_CALLER_DEPTH; i++) {
+			if (elements[i].getClassName().startsWith(DECOMPILER_PACKAGE)) {
 				return true;
 			}
 		}
 		return false;
+	}
+
+	private static final int MAX_CALLER_DEPTH = 8;
+
+	// java.lang.StackWalker (Java 9+) through reflection, since this project
+	// targets Java 8: it reads only the frames it needs, unlike a stack trace
+	private static final Object STACK_WALKER;
+	private static final Method STACK_WALKER_WALK;
+	private static final Method STACK_FRAME_GET_CLASS_NAME;
+	private static final Function<Stream<?>, Boolean> WALK_FUNCTION = frames -> frames.limit(MAX_CALLER_DEPTH)
+			.anyMatch(LenientClassNodeResolver::isDecompilerFrame);
+
+	private static boolean isDecompilerFrame(Object stackFrame) {
+		try {
+			return ((String) STACK_FRAME_GET_CLASS_NAME.invoke(stackFrame)).startsWith(DECOMPILER_PACKAGE);
+		} catch (ReflectiveOperationException e) {
+			return false;
+		}
+	}
+
+	static {
+		Object walker = null;
+		Method walk = null;
+		Method getClassName = null;
+		try {
+			Class<?> walkerClass = Class.forName("java.lang.StackWalker");
+			walker = walkerClass.getMethod("getInstance").invoke(null);
+			walk = walkerClass.getMethod("walk", Function.class);
+			getClassName = Class.forName("java.lang.StackWalker$StackFrame").getMethod("getClassName");
+		} catch (ReflectiveOperationException | RuntimeException e) {
+			walker = null;
+		}
+		STACK_WALKER = walker;
+		STACK_WALKER_WALK = walk;
+		STACK_FRAME_GET_CLASS_NAME = getClassName;
 	}
 }

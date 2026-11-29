@@ -166,6 +166,35 @@ public final class ModuleLocator {
 	}
 
 	/**
+	 * Returns the files and directories whose modification time changes when
+	 * the module is built or cleaned: the output directories and the
+	 * bookkeeping files the Maven compiler plugin rewrites on each compilation.
+	 * They may not exist.
+	 */
+	public static List<Path> getOutputStateFiles(Path moduleRoot) {
+		List<Path> result = new ArrayList<>();
+		if (moduleRoot == null) {
+			return result;
+		}
+		Path target = moduleRoot.resolve("target");
+		result.add(target);
+		result.add(target.resolve("classes"));
+		result.add(target.resolve("test-classes"));
+		Path mavenStatus = target.resolve("maven-status").resolve("maven-compiler-plugin");
+		result.add(mavenStatus.resolve("compile").resolve("default-compile").resolve("inputFiles.lst"));
+		result.add(mavenStatus.resolve("testCompile").resolve("default-testCompile").resolve("inputFiles.lst"));
+		Path gradleClasses = moduleRoot.resolve("build").resolve("classes");
+		result.add(gradleClasses);
+		if (Files.isDirectory(gradleClasses)) {
+			for (Path languageDir : listDirectories(gradleClasses)) {
+				result.add(languageDir);
+				result.addAll(listDirectories(languageDir));
+			}
+		}
+		return result;
+	}
+
+	/**
 	 * Returns true when the given directory, found while walking the sources of
 	 * a module, must not be walked: build output, version control and tooling
 	 * folders.

@@ -42,6 +42,7 @@ import org.codehaus.groovy.control.SourceUnit;
 
 import groovy.lang.GroovyClassLoader;
 import net.prominic.groovyls.compiler.control.GroovyLSCompilationUnit;
+import net.prominic.groovyls.compiler.control.OutputDirectoriesGroovyClassLoader;
 import net.prominic.groovyls.compiler.control.io.StringReaderSourceWithURI;
 import net.prominic.groovyls.util.FileContentsTracker;
 
@@ -60,6 +61,16 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 	private GroovyClassLoader classLoader;
 	private List<String> additionalClasspathList;
 	private Path configWorkspaceRoot;
+	private List<Path> moduleRoots;
+	private String outputState;
+	private long lastOutputStateCheckMillis;
+	private long outputStateCheckIntervalMillis = DEFAULT_OUTPUT_STATE_CHECK_INTERVAL_MILLIS;
+
+	/**
+	 * How often, at most, the output directories of the modules are checked for
+	 * changes (a build or a clean), which reloads the compiled classes.
+	 */
+	public static final long DEFAULT_OUTPUT_STATE_CHECK_INTERVAL_MILLIS = 2000;
 
 	public CompilationUnitFactory() {
 	}
@@ -78,6 +89,49 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 		config = null;
 		classLoader = null;
 		configWorkspaceRoot = null;
+		moduleRoots = null;
+		outputState = null;
+	}
+
+	public void setOutputStateCheckIntervalMillis(long millis) {
+		outputStateCheckIntervalMillis = millis;
+	}
+
+	/**
+	 * True when the compiled output of a module was built or cleaned since the
+	 * class loader was created. Checked at most once per interval.
+	 */
+	private boolean hasOutputStateChanged() {
+		long now = System.currentTimeMillis();
+		if (now - lastOutputStateCheckMillis < outputStateCheckIntervalMillis) {
+			return false;
+		}
+		lastOutputStateCheckMillis = now;
+		return !Objects.equals(outputState, computeOutputState());
+	}
+
+	private String computeOutputState() {
+		StringBuilder result = new StringBuilder();
+		for (Path moduleRoot : moduleRoots) {
+			for (Path file : ModuleLocator.getOutputStateFiles(moduleRoot)) {
+				long lastModified = -1;
+				try {
+					lastModified = Files.getLastModifiedTime(file).toMillis();
+				} catch (IOException e) {
+					// doesn't exist
+				}
+				result.append(file).append('=').append(lastModified).append('\n');
+			}
+		}
+		return result.toString();
+	}
+
+	private List<Path> getModuleOutputDirectories() {
+		List<Path> result = new ArrayList<>();
+		for (Path moduleRoot : moduleRoots) {
+			result.addAll(ModuleLocator.getOutputDirectories(moduleRoot));
+		}
+		return result;
 	}
 
 	public GroovyLSCompilationUnit create(Path workspaceRoot, Path moduleRoot, FileContentsTracker fileContentsTracker,
@@ -90,8 +144,20 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 			config = getConfiguration(workspaceRoot);
 		}
 
+		if (moduleRoots == null) {
+			moduleRoots = ModuleLocator.findAllModuleRoots(workspaceRoot);
+		}
+		if (classLoader != null && hasOutputStateChanged()) {
+			// a module was built or cleaned: its classes must be loaded again,
+			// so the units built with the old class loader are dropped
+			compilationUnits.clear();
+			classLoader = null;
+		}
 		if (classLoader == null) {
-			classLoader = new GroovyClassLoader(ClassLoader.getSystemClassLoader().getParent(), config, true);
+			outputState = computeOutputState();
+			lastOutputStateCheckMillis = System.currentTimeMillis();
+			classLoader = new OutputDirectoriesGroovyClassLoader(ClassLoader.getSystemClassLoader().getParent(),
+					config, getModuleOutputDirectories());
 		}
 
 		Path sourceRoot = moduleRoot != null ? moduleRoot : workspaceRoot;
@@ -155,7 +221,8 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 
 		List<String> classpathList = new ArrayList<>();
 		getClasspathList(classpathList);
-		getModuleOutputClasspathList(workspaceRoot, classpathList);
+		// the compiled output of the modules is not in this list: the class
+		// loader indexes it (see OutputDirectoriesGroovyClassLoader)
 		config.setClasspathList(classpathList);
 
 		return config;
@@ -188,23 +255,6 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 				if (file.getName().endsWith(".jar")) {
 					result.add(entry);
 				}
-			}
-		}
-	}
-
-	/**
-	 * Adds the compiled output directories (target/classes, build/classes/...)
-	 * of every module of the workspace, so that a module can resolve the types
-	 * of the other modules, and the Java types of its own, without compiling
-	 * their sources.
-	 */
-	protected void getModuleOutputClasspathList(Path workspaceRoot, List<String> result) {
-		if (workspaceRoot == null) {
-			return;
-		}
-		for (Path moduleRoot : ModuleLocator.findAllModuleRoots(workspaceRoot)) {
-			for (Path outputDir : ModuleLocator.getOutputDirectories(moduleRoot)) {
-				result.add(outputDir.toString());
 			}
 		}
 	}

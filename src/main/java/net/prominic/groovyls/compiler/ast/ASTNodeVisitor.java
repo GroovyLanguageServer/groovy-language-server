@@ -127,6 +127,9 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 	}
 
 	private SourceUnit sourceUnit;
+	// computing the URI of a file source touches the file system, so it's
+	// computed once per source unit instead of once per AST node
+	private URI sourceUnitURI;
 
 	@Override
 	protected SourceUnit getSourceUnit() {
@@ -145,7 +148,7 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 			isSynthetic = annotatedNode.isSynthetic();
 		}
 		if (!isSynthetic) {
-			URI uri = sourceUnit.getSource().getURI();
+			URI uri = sourceUnitURI;
 			nodesByURI.get(uri).add(node);
 
 			ASTNodeLookupData data = new ASTNodeLookupData();
@@ -303,6 +306,7 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 	public void visitSourceUnit(SourceUnit unit) {
 		sourceUnit = unit;
 		URI uri = sourceUnit.getSource().getURI();
+		sourceUnitURI = uri;
 		nodesByURI.put(uri, new ArrayList<>());
 		classNodesByURI.put(uri, new ArrayList<>());
 		stack.clear();
@@ -311,6 +315,7 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 			visitModule(moduleNode);
 		}
 		sourceUnit = null;
+		sourceUnitURI = null;
 		stack.clear();
 	}
 
@@ -328,8 +333,7 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 	// GroovyClassVisitor
 
 	public void visitClass(ClassNode node) {
-		URI uri = sourceUnit.getSource().getURI();
-		classNodesByURI.get(uri).add(node);
+		classNodesByURI.get(sourceUnitURI).add(node);
 		pushASTNode(node);
 		try {
 			ClassNode unresolvedSuperClass = node.getUnresolvedSuperClass();

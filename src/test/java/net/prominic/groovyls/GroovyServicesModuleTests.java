@@ -88,7 +88,10 @@ class GroovyServicesModuleTests {
 	}
 
 	private void createServices(long debounceMillis) {
-		services = new GroovyServices(new CompilationUnitFactory());
+		CompilationUnitFactory factory = new CompilationUnitFactory();
+		// check the compiled output for changes on every compilation
+		factory.setOutputStateCheckIntervalMillis(0);
+		services = new GroovyServices(factory);
 		services.setCompileDebounceMillis(debounceMillis);
 		services.setWorkspaceRoot(workspaceRoot);
 		services.connect(new NoOpLanguageClient());
@@ -230,6 +233,32 @@ class GroovyServicesModuleTests {
 		Assertions.assertFalse(documentSymbols(uri).isEmpty());
 	}
 
+	@Test
+	void testRebuiltOutputOfAnotherModuleIsReloaded() throws Exception {
+		createServices(0);
+		StringBuilder contents = new StringBuilder();
+		contents.append("package a\n");
+		contents.append("class AReloads {\n");
+		contents.append("  void m() {\n");
+		contents.append("    b.BType bt = new b.BType()\n");
+		contents.append("    bt.\n");
+		contents.append("  }\n");
+		contents.append("}\n");
+		String uri = open(moduleA.resolve("src/main/groovy/a/AReloads.groovy"), contents.toString());
+		Assertions.assertTrue(labels(complete(uri, new Position(4, 7))).contains("helloFromB"));
+
+		// like "mvn clean compile" of module B, with a changed class
+		deleteRecursively(moduleB.resolve("target"));
+		compileToDirectory(moduleB.resolve("target/classes"), "b/BType.groovy",
+				"package b\nclass BType {\n  String rebuiltMethod() { 'hi' }\n}\n");
+		touchLater(moduleB.resolve("target"));
+
+		change(uri, 2, contents.toString());
+		List<String> labels = labels(complete(uri, new Position(4, 7)));
+		Assertions.assertTrue(labels.contains("rebuiltMethod"), labels.toString());
+		Assertions.assertFalse(labels.contains("helloFromB"), labels.toString());
+	}
+
 	// --- helpers
 
 	private String open(Path file, String contents) {
@@ -252,6 +281,23 @@ class GroovyServicesModuleTests {
 
 	private List<CompletionItem> complete(String uri, Position position) throws Exception {
 		return services.completion(new CompletionParams(new TextDocumentIdentifier(uri), position)).get().getLeft();
+	}
+
+	private static List<String> labels(List<CompletionItem> items) {
+		return items.stream().map(CompletionItem::getLabel).collect(Collectors.toList());
+	}
+
+	private static void deleteRecursively(Path dir) throws IOException {
+		try (java.util.stream.Stream<Path> paths = Files.walk(dir)) {
+			for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).collect(Collectors.toList())) {
+				Files.delete(path);
+			}
+		}
+	}
+
+	/** Makes sure the modification time differs, whatever the file system resolution. */
+	private static void touchLater(Path path) throws IOException {
+		Files.setLastModifiedTime(path, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 60_000));
 	}
 
 	private static void write(Path file, String contents) throws IOException {
