@@ -42,6 +42,7 @@ public class GroovyLSCompilationUnit extends CompilationUnit {
 	public GroovyLSCompilationUnit(CompilerConfiguration config, CodeSource security, GroovyClassLoader loader) {
 		super(config, security, loader);
 		this.errorCollector = new LanguageServerErrorCollector(config);
+		setClassNodeResolver(new LenientClassNodeResolver());
 	}
 
 	public void setErrorCollector(LanguageServerErrorCollector errorCollector) {
