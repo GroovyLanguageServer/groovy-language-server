@@ -147,7 +147,13 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 			AnnotatedNode annotatedNode = (AnnotatedNode) node;
 			isSynthetic = annotatedNode.isSynthetic();
 		}
-		if (!isSynthetic) {
+		ASTLookupKey key = new ASTLookupKey(node);
+		// some AST transformations put the same node in several places of the
+		// tree. Keep the parent of the first place: replacing it can make a
+		// node an ancestor of itself, and walking up the parents never ends.
+		// The first parent was always added before the node, so the parents
+		// can't form a cycle.
+		if (!isSynthetic && !lookup.containsKey(key)) {
 			URI uri = sourceUnitURI;
 			nodesByURI.get(uri).add(node);
 
@@ -156,7 +162,7 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 			if (stack.size() > 0) {
 				data.parent = stack.lastElement();
 			}
-			lookup.put(new ASTLookupKey(node), data);
+			lookup.put(key, data);
 		}
 
 		stack.add(node);
