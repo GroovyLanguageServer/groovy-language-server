@@ -64,6 +64,7 @@ import net.prominic.groovyls.compiler.ast.ASTNodeVisitor;
 import net.prominic.groovyls.compiler.util.GroovyASTUtils;
 import net.prominic.groovyls.compiler.util.GroovydocUtils;
 import net.prominic.groovyls.util.GroovyLanguageServerUtils;
+import net.prominic.lsp.utils.Positions;
 
 public class CompletionProvider {
 	private ASTNodeVisitor ast;
@@ -128,7 +129,38 @@ public class CompletionProvider {
 			return;
 		}
 		String memberName = getMemberName(propExpr.getPropertyAsString(), propertyRange, position);
-		populateItemsFromExpression(propExpr.getObjectExpression(), memberName, items);
+		populateItemsFromExpression(getCompletedObjectExpression(propExpr.getObjectExpression(), position), memberName,
+				items);
+	}
+
+	/**
+	 * Groovy continues an expression after a dot on the next line, so "a." typed
+	 * above a line "b.c()" is parsed as "a.b.c()". The members that start after
+	 * the position are not what is being completed: skip them, down to the
+	 * expression before the dot that the user just typed.
+	 */
+	private Expression getCompletedObjectExpression(Expression objectExpression, Position position) {
+		Expression current = objectExpression;
+		while (true) {
+			Expression inner;
+			ASTNode member;
+			if (current instanceof PropertyExpression) {
+				PropertyExpression propExpr = (PropertyExpression) current;
+				inner = propExpr.getObjectExpression();
+				member = propExpr.getProperty();
+			} else if (current instanceof MethodCallExpression) {
+				MethodCallExpression methodCallExpr = (MethodCallExpression) current;
+				inner = methodCallExpr.getObjectExpression();
+				member = methodCallExpr.getMethod();
+			} else {
+				return current;
+			}
+			Range memberRange = GroovyLanguageServerUtils.astNodeToRange(member);
+			if (inner == null || memberRange == null || Positions.COMPARATOR.compare(memberRange.getStart(), position) < 0) {
+				return current;
+			}
+			current = inner;
+		}
 	}
 
 	private void populateItemsFromMethodCallExpression(MethodCallExpression methodCallExpr, Position position,
@@ -138,7 +170,8 @@ public class CompletionProvider {
 			return;
 		}
 		String memberName = getMemberName(methodCallExpr.getMethodAsString(), methodRange, position);
-		populateItemsFromExpression(methodCallExpr.getObjectExpression(), memberName, items);
+		populateItemsFromExpression(getCompletedObjectExpression(methodCallExpr.getObjectExpression(), position),
+				memberName, items);
 	}
 
 	private void populateItemsFromImportNode(ImportNode importNode, Position position, List<CompletionItem> items) {
