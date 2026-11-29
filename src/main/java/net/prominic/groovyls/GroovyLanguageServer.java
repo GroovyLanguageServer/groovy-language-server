@@ -43,6 +43,7 @@ import org.eclipse.lsp4j.services.WorkspaceService;
 
 import net.prominic.groovyls.config.CompilationUnitFactory;
 import net.prominic.groovyls.config.ICompilationUnitFactory;
+import net.prominic.groovyls.config.MavenClasspathResolver;
 
 public class GroovyLanguageServer implements LanguageServer, LanguageClientAware {
 
@@ -61,7 +62,19 @@ public class GroovyLanguageServer implements LanguageServer, LanguageClientAware
     private GroovyServices groovyServices;
 
     public GroovyLanguageServer() {
-        this(new CompilationUnitFactory());
+        this(createDefaultCompilationUnitFactory());
+    }
+
+    /**
+     * The dependencies of Maven modules are found with Maven, unless the
+     * GROOVYLS_MAVEN_CLASSPATH environment variable is "false".
+     */
+    private static CompilationUnitFactory createDefaultCompilationUnitFactory() {
+        CompilationUnitFactory factory = new CompilationUnitFactory();
+        if (!"false".equalsIgnoreCase(System.getenv("GROOVYLS_MAVEN_CLASSPATH"))) {
+            factory.setMavenClasspathResolver(new MavenClasspathResolver());
+        }
+        return factory;
     }
 
     public GroovyLanguageServer(ICompilationUnitFactory compilationUnitFactory) {

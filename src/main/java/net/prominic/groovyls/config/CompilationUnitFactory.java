@@ -32,6 +32,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -48,17 +49,35 @@ import net.prominic.groovyls.util.FileContentsTracker;
 
 /**
  * Creates one compilation unit per module of the workspace (see
- * {@link ModuleLocator}). All the units share the same configuration and class
- * loader, whose classpath contains the additional classpath entries and the
- * compiled output directories of every module of the workspace.
+ * {@link ModuleLocator}). All the units share the same configuration. Each
+ * module has its own class loader, whose classpath contains the additional
+ * classpath entries, the compiled output directories of every module of the
+ * workspace, and the dependencies of the module found by the
+ * {@link MavenClasspathResolver}, if any.
+ *
+ * The dependencies are asked to Maven only when the client didn't send a
+ * classpath (the groovy.classpath setting): a client that knows the classpath
+ * of the project is trusted.
  */
 public class CompilationUnitFactory implements ICompilationUnitFactory {
 	private static final String FILE_EXTENSION_GROOVY = ".groovy";
 	private static final Path NO_WORKSPACE = Paths.get("");
 
+	/**
+	 * Spock's global transformation rewrites the specifications (blocks,
+	 * shared fields) into code that doesn't match the source anymore, and the
+	 * Spock jar of a project may be built for another Groovy version than the
+	 * one of the language server.
+	 */
+	private static final Set<String> DISABLED_GLOBAL_TRANSFORMATIONS = Collections
+			.singleton("org.spockframework.compiler.SpockTransform");
+
 	private Map<Path, GroovyLSCompilationUnit> compilationUnits = new HashMap<>();
 	private CompilerConfiguration config;
-	private GroovyClassLoader classLoader;
+	private OutputDirectoriesGroovyClassLoader.Index outputIndex;
+	private Map<Path, GroovyClassLoader> classLoaders = new HashMap<>();
+	private Map<Path, List<Path>> classLoaderJars = new HashMap<>();
+	private MavenClasspathResolver mavenClasspathResolver;
 	private List<String> additionalClasspathList;
 	private Path configWorkspaceRoot;
 	private List<Path> moduleRoots;
@@ -87,10 +106,58 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 	public void invalidateCompilationUnit() {
 		compilationUnits.clear();
 		config = null;
-		classLoader = null;
+		clearClassLoaders();
 		configWorkspaceRoot = null;
 		moduleRoots = null;
 		outputState = null;
+	}
+
+	private void clearClassLoaders() {
+		outputIndex = null;
+		classLoaders.clear();
+		classLoaderJars.clear();
+	}
+
+	/**
+	 * Sets the resolver of the dependencies of Maven modules, or null to use
+	 * only the configured classpath.
+	 */
+	public void setMavenClasspathResolver(MavenClasspathResolver mavenClasspathResolver) {
+		this.mavenClasspathResolver = mavenClasspathResolver;
+	}
+
+	public MavenClasspathResolver getMavenClasspathResolver() {
+		return mavenClasspathResolver;
+	}
+
+	private List<Path> getModuleJars(Path workspaceRoot, Path moduleRoot) {
+		if (mavenClasspathResolver == null || moduleRoot == null
+				|| (additionalClasspathList != null && !additionalClasspathList.isEmpty())) {
+			return Collections.emptyList();
+		}
+		return mavenClasspathResolver.getClasspath(workspaceRoot, moduleRoot);
+	}
+
+	/**
+	 * Returns the class loader of a module, which is created again when the
+	 * jars of the module changed.
+	 */
+	private GroovyClassLoader getClassLoader(Path workspaceRoot, Path moduleRoot, Path unitKey) {
+		List<Path> jars = getModuleJars(workspaceRoot, moduleRoot);
+		GroovyClassLoader result = classLoaders.get(unitKey);
+		if (result != null && jars.equals(classLoaderJars.get(unitKey))) {
+			return result;
+		}
+		if (outputIndex == null) {
+			outputIndex = new OutputDirectoriesGroovyClassLoader.Index(getModuleOutputDirectories());
+		}
+		result = new OutputDirectoriesGroovyClassLoader(ClassLoader.getSystemClassLoader().getParent(), config,
+				outputIndex, jars);
+		classLoaders.put(unitKey, result);
+		classLoaderJars.put(unitKey, jars);
+		// the unit was built with the classes of the old class loader
+		compilationUnits.remove(unitKey);
+		return result;
 	}
 
 	public void setOutputStateCheckIntervalMillis(long millis) {
@@ -147,21 +214,20 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 		if (moduleRoots == null) {
 			moduleRoots = ModuleLocator.findAllModuleRoots(workspaceRoot);
 		}
-		if (classLoader != null && hasOutputStateChanged()) {
+		if (outputIndex != null && hasOutputStateChanged()) {
 			// a module was built or cleaned: its classes must be loaded again,
-			// so the units built with the old class loader are dropped
+			// so the units built with the old class loaders are dropped
 			compilationUnits.clear();
-			classLoader = null;
+			clearClassLoaders();
 		}
-		if (classLoader == null) {
+		if (outputIndex == null) {
 			outputState = computeOutputState();
 			lastOutputStateCheckMillis = System.currentTimeMillis();
-			classLoader = new OutputDirectoriesGroovyClassLoader(ClassLoader.getSystemClassLoader().getParent(),
-					config, getModuleOutputDirectories());
 		}
 
 		Path sourceRoot = moduleRoot != null ? moduleRoot : workspaceRoot;
 		Path unitKey = sourceRoot != null ? sourceRoot : NO_WORKSPACE;
+		GroovyClassLoader classLoader = getClassLoader(workspaceRoot, moduleRoot, unitKey);
 		GroovyLSCompilationUnit compilationUnit = compilationUnits.get(unitKey);
 		if (compilationUnit == null) {
 			compilationUnit = new GroovyLSCompilationUnit(config, null, classLoader);
@@ -218,6 +284,7 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 		Map<String, Boolean> optimizationOptions = new HashMap<>();
 		optimizationOptions.put(CompilerConfiguration.GROOVYDOC, true);
 		config.setOptimizationOptions(optimizationOptions);
+		config.setDisabledGlobalASTTransformations(new HashSet<>(DISABLED_GLOBAL_TRANSFORMATIONS));
 
 		List<String> classpathList = new ArrayList<>();
 		getClasspathList(classpathList);

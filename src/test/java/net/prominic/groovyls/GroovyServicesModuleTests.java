@@ -54,6 +54,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import net.prominic.groovyls.config.CompilationUnitFactory;
+import net.prominic.groovyls.config.MavenClasspathResolver;
 
 /**
  * Module scoped compilation units and debounced compilation.
@@ -257,6 +258,57 @@ class GroovyServicesModuleTests {
 		List<String> labels = labels(complete(uri, new Position(4, 7)));
 		Assertions.assertTrue(labels.contains("rebuiltMethod"), labels.toString());
 		Assertions.assertFalse(labels.contains("helloFromB"), labels.toString());
+	}
+
+	@Test
+	void testMavenDependenciesOfTheModuleAreLoadedWhenResolved() throws Exception {
+		Path dependency = tempDir.resolve("repository/dep-classes");
+		compileToDirectory(dependency, "dep/DepType.groovy",
+				"package dep\nclass DepType {\n  String fromDependency() { 'x' }\n}\n");
+		MavenClasspathResolver resolver = new MavenClasspathResolver(tempDir.resolve("cache")) {
+			@Override
+			protected boolean runMaven(Path workspace, Path module, Path outputFile, Path logFile) {
+				if (!module.equals(moduleA)) {
+					return false;
+				}
+				try {
+					write(outputFile, dependency.toString());
+				} catch (IOException e) {
+					return false;
+				}
+				return true;
+			}
+		};
+		CompilationUnitFactory factory = new CompilationUnitFactory();
+		factory.setOutputStateCheckIntervalMillis(0);
+		factory.setMavenClasspathResolver(resolver);
+		services = new GroovyServices(factory);
+		services.setCompileDebounceMillis(0);
+		services.setWorkspaceRoot(workspaceRoot);
+		services.connect(new NoOpLanguageClient());
+
+		StringBuilder contents = new StringBuilder();
+		contents.append("package a\n");
+		contents.append("class UsesDependency {\n");
+		contents.append("  void m() {\n");
+		contents.append("    dep.DepType d = new dep.DepType()\n");
+		contents.append("    d.\n");
+		contents.append("  }\n");
+		contents.append("}\n");
+		String uri = open(moduleA.resolve("src/main/groovy/a/UsesDependency.groovy"), contents.toString());
+
+		// Maven runs in the background, and the module is compiled again when
+		// its classpath is ready
+		List<String> labels = Collections.emptyList();
+		long deadline = System.currentTimeMillis() + 30_000;
+		while (System.currentTimeMillis() < deadline) {
+			labels = labels(complete(uri, new Position(4, 6)));
+			if (labels.contains("fromDependency")) {
+				break;
+			}
+			Thread.sleep(100);
+		}
+		Assertions.assertTrue(labels.contains("fromDependency"), labels.toString());
 	}
 
 	// --- helpers

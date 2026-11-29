@@ -100,7 +100,9 @@ import io.github.classgraph.ClassGraphException;
 import io.github.classgraph.ScanResult;
 import net.prominic.groovyls.compiler.ast.ASTNodeVisitor;
 import net.prominic.groovyls.compiler.control.GroovyLSCompilationUnit;
+import net.prominic.groovyls.config.CompilationUnitFactory;
 import net.prominic.groovyls.config.ICompilationUnitFactory;
+import net.prominic.groovyls.config.MavenClasspathResolver;
 import net.prominic.groovyls.config.ModuleLocator;
 import net.prominic.groovyls.providers.CompletionProvider;
 import net.prominic.groovyls.providers.DefinitionProvider;
@@ -130,9 +132,18 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 		ASTNodeVisitor astVisitor;
 		URI previousContext;
 		Map<URI, List<Diagnostic>> prevDiagnosticsByFile;
+		GroovyClassLoader classLoader;
+		ScanResult classGraphScanResult;
 
 		ModuleContext(Path root) {
 			this.root = root;
+		}
+	}
+
+	private static void closeScanResult(ModuleContext context) {
+		if (context.classGraphScanResult != null) {
+			context.classGraphScanResult.close();
+			context.classGraphScanResult = null;
 		}
 	}
 
@@ -150,8 +161,6 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 	private Path workspaceRoot;
 	private ICompilationUnitFactory compilationUnitFactory;
 	private FileContentsTracker fileContentsTracker = new FileContentsTracker();
-	private ScanResult classGraphScanResult = null;
-	private GroovyClassLoader classLoader = null;
 
 	/**
 	 * Guards the compilation units and the AST visitors: a module is compiled
@@ -168,6 +177,34 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 
 	public GroovyServices(ICompilationUnitFactory factory) {
 		compilationUnitFactory = factory;
+		if (factory instanceof CompilationUnitFactory) {
+			MavenClasspathResolver resolver = ((CompilationUnitFactory) factory).getMavenClasspathResolver();
+			if (resolver != null) {
+				resolver.setListener(this::onModuleClasspathChanged);
+			}
+		}
+	}
+
+	/**
+	 * Maven found the dependencies of a module in the background: compile the
+	 * module again with them, if it was compiled already.
+	 */
+	private void onModuleClasspathChanged(Path moduleRoot) {
+		synchronized (compileLock) {
+			for (ModuleContext context : moduleContexts.values()) {
+				if (context.root == null || context.compilationUnit == null
+						|| !context.root.toAbsolutePath().normalize().equals(moduleRoot)) {
+					continue;
+				}
+				cancelPendingCompilation(context.root);
+				try {
+					compileAndVisitAST(context, context.previousContext);
+				} catch (Throwable e) {
+					System.err.println("Unexpected exception in language server when compiling Groovy.");
+					e.printStackTrace(System.err);
+				}
+			}
+		}
 	}
 
 	public void setWorkspaceRoot(Path workspaceRoot) {
@@ -381,7 +418,7 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 
 			CompletableFuture<Either<List<CompletionItem>, CompletionList>> result = null;
 			try {
-				CompletionProvider provider = new CompletionProvider(context.astVisitor, classGraphScanResult);
+				CompletionProvider provider = new CompletionProvider(context.astVisitor, context.classGraphScanResult);
 				result = withFallback(() -> provider.provideCompletion(params.getTextDocument(), params.getPosition(),
 						params.getContext()), Either.forLeft(Collections.emptyList()));
 			} finally {
@@ -719,19 +756,21 @@ public class GroovyServices implements TextDocumentService, WorkspaceService, La
 				System.err.println("Failed to create target directory: " + targetDirectory.getAbsolutePath());
 			}
 			GroovyClassLoader newClassLoader = compilationUnit.getClassLoader();
-			if (!newClassLoader.equals(classLoader)) {
-				classLoader = newClassLoader;
-
+			// each module has its own class loader (its own dependencies): the
+			// classes available for completion are scanned once per loader
+			if (!newClassLoader.equals(context.classLoader)) {
+				context.classLoader = newClassLoader;
+				closeScanResult(context);
 				try {
-					classGraphScanResult = new ClassGraph().overrideClassLoaders(classLoader).enableClassInfo()
-							.enableSystemJarsAndModules()
-							.scan();
+					context.classGraphScanResult = new ClassGraph().overrideClassLoaders(newClassLoader)
+							.enableClassInfo().enableSystemJarsAndModules().scan();
 				} catch (ClassGraphException e) {
-					classGraphScanResult = null;
+					context.classGraphScanResult = null;
 				}
 			}
 		} else {
-			classGraphScanResult = null;
+			context.classLoader = null;
+			closeScanResult(context);
 		}
 
 		return compilationUnit != null && compilationUnit.equals(oldCompilationUnit);

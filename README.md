@@ -19,6 +19,8 @@ The following configuration options are supported:
 - groovy.java.home (`string` - sets a custom JDK path)
 - groovy.classpath (`string[]` - sets a custom classpath to include _.jar_ files)
 
+When `groovy.classpath` is not set, the dependencies of each Maven module (a folder with a `pom.xml` and a `src` folder) are found in the background with `mvn dependency:build-classpath`. The Maven wrapper (`mvnw`) of the module or of a parent folder is used when there is one, otherwise the command in the `GROOVYLS_MAVEN` environment variable, otherwise `mvn` from the `PATH`. The result is cached in the temporary directory, and computed again when a `pom.xml` of the module or of its parents changes. Set the `GROOVYLS_MAVEN_CLASSPATH` environment variable to `false` to turn this off.
+
 ## Build
 
 To build from the command line, run the following command:
