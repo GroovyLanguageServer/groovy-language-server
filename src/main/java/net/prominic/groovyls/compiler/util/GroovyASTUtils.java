@@ -262,6 +262,7 @@ public class GroovyASTUtils {
                 }
                 i++;
             }
+            return result;
         }
         return Collections.emptyList();
     }
