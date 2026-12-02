@@ -26,8 +26,10 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import org.eclipse.lsp4j.DidChangeTextDocumentParams;
 import org.eclipse.lsp4j.DidCloseTextDocumentParams;
@@ -37,38 +39,60 @@ import org.eclipse.lsp4j.TextDocumentContentChangeEvent;
 
 import net.prominic.lsp.utils.Positions;
 
+/**
+ * Keeps the contents of the open files and the set of files changed since the
+ * last compilation. Thread safe: changes are recorded on the LSP thread while
+ * compilations may run on a background thread.
+ */
 public class FileContentsTracker {
 
 	private Map<URI, String> openFiles = new HashMap<>();
 	private Set<URI> changedFiles = new HashSet<>();
 
-	public Set<URI> getOpenURIs() {
-		return openFiles.keySet();
+	public synchronized Set<URI> getOpenURIs() {
+		return new HashSet<>(openFiles.keySet());
 	}
 
-	public Set<URI> getChangedURIs() {
-		return changedFiles;
+	public synchronized Set<URI> getChangedURIs() {
+		return new HashSet<>(changedFiles);
 	}
 
-	public void resetChangedFiles() {
+	public synchronized void resetChangedFiles() {
 		changedFiles = new HashSet<>();
 	}
 
-	public void forceChanged(URI uri) {
+	/**
+	 * Removes from the changed files, and returns, the ones accepted by the
+	 * filter. Used to consume the changes of a single module atomically.
+	 */
+	public synchronized Set<URI> drainChangedURIs(Predicate<URI> filter) {
+		Set<URI> result = new HashSet<>();
+		Iterator<URI> iterator = changedFiles.iterator();
+		while (iterator.hasNext()) {
+			URI uri = iterator.next();
+			if (filter.test(uri)) {
+				result.add(uri);
+				iterator.remove();
+			}
+		}
+		return result;
+	}
+
+	public synchronized void forceChanged(URI uri) {
 		changedFiles.add(uri);
 	}
 
-	public boolean isOpen(URI uri) {
+	public synchronized boolean isOpen(URI uri) {
 		return openFiles.containsKey(uri);
 	}
 
-	public void didOpen(DidOpenTextDocumentParams params) {
+	public synchronized void didOpen(DidOpenTextDocumentParams params) {
 		URI uri = URI.create(params.getTextDocument().getUri());
 		openFiles.put(uri, params.getTextDocument().getText());
 		changedFiles.add(uri);
 	}
 
-	public void didChange(DidChangeTextDocumentParams params) {
+	public synchronized void didChange(DidChangeTextDocumentParams params) {
 		URI uri = URI.create(params.getTextDocument().getUri());
 		String oldText = openFiles.get(uri);
 		TextDocumentContentChangeEvent change = params.getContentChanges().get(0);
@@ -87,14 +111,19 @@ public class FileContentsTracker {
 		changedFiles.add(uri);
 	}
 
-	public void didClose(DidCloseTextDocumentParams params) {
+	public synchronized void didClose(DidCloseTextDocumentParams params) {
 		URI uri = URI.create(params.getTextDocument().getUri());
 		openFiles.remove(uri);
 		changedFiles.add(uri);
 	}
 
 	public String getContents(URI uri) {
-		if (!openFiles.containsKey(uri)) {
+		synchronized (this) {
+			if (openFiles.containsKey(uri)) {
+				return openFiles.get(uri);
+			}
+		}
+		{
 			BufferedReader reader = null;
 			try {
 				reader = Files.newBufferedReader(Paths.get(uri));
@@ -115,10 +144,9 @@ public class FileContentsTracker {
 				}
 			}
 		}
-		return openFiles.get(uri);
 	}
 
-	public void setContents(URI uri, String contents) {
+	public synchronized void setContents(URI uri, String contents) {
 		openFiles.put(uri, contents);
 	}
 }

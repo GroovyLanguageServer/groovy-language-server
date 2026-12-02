@@ -127,6 +127,9 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 	}
 
 	private SourceUnit sourceUnit;
+	// computing the URI of a file source touches the file system, so it's
+	// computed once per source unit instead of once per AST node
+	private URI sourceUnitURI;
 
 	@Override
 	protected SourceUnit getSourceUnit() {
@@ -144,8 +147,14 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 			AnnotatedNode annotatedNode = (AnnotatedNode) node;
 			isSynthetic = annotatedNode.isSynthetic();
 		}
-		if (!isSynthetic) {
-			URI uri = sourceUnit.getSource().getURI();
+		ASTLookupKey key = new ASTLookupKey(node);
+		// some AST transformations put the same node in several places of the
+		// tree. Keep the parent of the first place: replacing it can make a
+		// node an ancestor of itself, and walking up the parents never ends.
+		// The first parent was always added before the node, so the parents
+		// can't form a cycle.
+		if (!isSynthetic && !lookup.containsKey(key)) {
+			URI uri = sourceUnitURI;
 			nodesByURI.get(uri).add(node);
 
 			ASTNodeLookupData data = new ASTNodeLookupData();
@@ -153,7 +162,7 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 			if (stack.size() > 0) {
 				data.parent = stack.lastElement();
 			}
-			lookup.put(new ASTLookupKey(node), data);
+			lookup.put(key, data);
 		}
 
 		stack.add(node);
@@ -303,6 +312,7 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 	public void visitSourceUnit(SourceUnit unit) {
 		sourceUnit = unit;
 		URI uri = sourceUnit.getSource().getURI();
+		sourceUnitURI = uri;
 		nodesByURI.put(uri, new ArrayList<>());
 		classNodesByURI.put(uri, new ArrayList<>());
 		stack.clear();
@@ -311,6 +321,7 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 			visitModule(moduleNode);
 		}
 		sourceUnit = null;
+		sourceUnitURI = null;
 		stack.clear();
 	}
 
@@ -328,8 +339,7 @@ public class ASTNodeVisitor extends ClassCodeVisitorSupport {
 	// GroovyClassVisitor
 
 	public void visitClass(ClassNode node) {
-		URI uri = sourceUnit.getSource().getURI();
-		classNodesByURI.get(uri).add(node);
+		classNodesByURI.get(sourceUnitURI).add(node);
 		pushASTNode(node);
 		try {
 			ClassNode unresolvedSuperClass = node.getUnresolvedSuperClass();

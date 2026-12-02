@@ -154,6 +154,36 @@ class GroovyServicesCompletionTests {
 		Assertions.assertEquals(1, filteredItems.size());
 	}
 
+	/**
+	 * Groovy continues an expression after a dot on the next line: "memberVar."
+	 * above "memberVar.trim()" is parsed as "memberVar.memberVar.trim()".
+	 */
+	@Test
+	void testMemberAccessAfterDotFollowedByAnotherLine() throws Exception {
+		Path filePath = srcRoot.resolve("Completion.groovy");
+		String uri = filePath.toUri().toString();
+		StringBuilder contents = new StringBuilder();
+		contents.append("class Completion {\n");
+		contents.append("  String memberVar\n");
+		contents.append("  public Completion() {\n");
+		contents.append("    memberVar.\n");
+		contents.append("    memberVar.trim()\n");
+		contents.append("  }\n");
+		contents.append("}");
+		TextDocumentItem textDocumentItem = new TextDocumentItem(uri, LANGUAGE_GROOVY, 1, contents.toString());
+		services.didOpen(new DidOpenTextDocumentParams(textDocumentItem));
+		TextDocumentIdentifier textDocument = new TextDocumentIdentifier(uri);
+		Position position = new Position(3, 14);
+		Either<List<CompletionItem>, CompletionList> result = services
+				.completion(new CompletionParams(textDocument, position)).get();
+		Assertions.assertTrue(result.isLeft());
+		List<CompletionItem> items = result.getLeft();
+		List<CompletionItem> filteredItems = items.stream().filter(item -> {
+			return item.getLabel().equals("charAt") && item.getKind().equals(CompletionItemKind.Method);
+		}).collect(Collectors.toList());
+		Assertions.assertEquals(1, filteredItems.size());
+	}
+
 	@Test
 	void testMemberAccessOnThisAfterDot() throws Exception {
 		Path filePath = srcRoot.resolve("Completion.groovy");
@@ -178,6 +208,33 @@ class GroovyServicesCompletionTests {
 			return item.getLabel().equals("memberVar") && item.getKind().equals(CompletionItemKind.Field);
 		}).collect(Collectors.toList());
 		Assertions.assertEquals(1, filteredItems.size());
+	}
+
+	@Test
+	void testMemberAccessShowsTheGroovydocOfAProperty() throws Exception {
+		Path filePath = srcRoot.resolve("Completion.groovy");
+		String uri = filePath.toUri().toString();
+		StringBuilder contents = new StringBuilder();
+		contents.append("class Completion {\n");
+		contents.append("  /** The documented property. */\n");
+		contents.append("  String memberVar\n");
+		contents.append("  public Completion() {\n");
+		contents.append("    this.\n");
+		contents.append("  }\n");
+		contents.append("}");
+		TextDocumentItem textDocumentItem = new TextDocumentItem(uri, LANGUAGE_GROOVY, 1, contents.toString());
+		services.didOpen(new DidOpenTextDocumentParams(textDocumentItem));
+		TextDocumentIdentifier textDocument = new TextDocumentIdentifier(uri);
+		Position position = new Position(4, 9);
+		Either<List<CompletionItem>, CompletionList> result = services
+				.completion(new CompletionParams(textDocument, position)).get();
+		Assertions.assertTrue(result.isLeft());
+		List<CompletionItem> filteredItems = result.getLeft().stream()
+				.filter(item -> item.getLabel().equals("memberVar")).collect(Collectors.toList());
+		Assertions.assertEquals(1, filteredItems.size());
+		CompletionItem item = filteredItems.get(0);
+		Assertions.assertNotNull(item.getDocumentation());
+		Assertions.assertTrue(item.getDocumentation().getRight().getValue().contains("The documented property."));
 	}
 
 	@Test

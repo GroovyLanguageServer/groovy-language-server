@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 import org.codehaus.groovy.ast.ASTNode;
@@ -173,6 +174,20 @@ public class GroovyASTUtils {
         return null;
     }
 
+    /**
+     * Members of classes loaded from the classpath are initialized lazily, and
+     * the initialization fails with NoClassDefFoundError when the types in
+     * their signature are not on the classpath. Such members are skipped
+     * instead of failing the whole request.
+     */
+    private static boolean matchesStatic(boolean statics, BooleanSupplier isStatic) {
+        try {
+            return statics == isStatic.getAsBoolean();
+        } catch (NoClassDefFoundError e) {
+            return false;
+        }
+    }
+
     public static List<FieldNode> getFieldsForLeftSideOfPropertyExpression(Expression node, ASTNodeVisitor astVisitor) {
         ClassNode classNode = getTypeOfNode(node, astVisitor);
         if (classNode != null) {
@@ -187,7 +202,7 @@ public class GroovyASTUtils {
                 ClassNode current = classNodes.get(i);
 
                 result.addAll(current.getFields().stream().filter(fieldNode -> {
-                    return statics ? fieldNode.isStatic() : !fieldNode.isStatic();
+                    return matchesStatic(statics, fieldNode::isStatic);
                 }).collect(Collectors.toList()));
 
                 if (current.isInterface()) {
@@ -227,7 +242,7 @@ public class GroovyASTUtils {
                 ClassNode current = classNodes.get(i);
 
                 result.addAll(current.getProperties().stream().filter(propNode -> {
-                    return statics ? propNode.isStatic() : !propNode.isStatic();
+                    return matchesStatic(statics, propNode::isStatic);
                 }).collect(Collectors.toList()));
 
                 if (current.isInterface()) {
@@ -247,6 +262,7 @@ public class GroovyASTUtils {
                 }
                 i++;
             }
+            return result;
         }
         return Collections.emptyList();
     }
@@ -266,7 +282,7 @@ public class GroovyASTUtils {
                 ClassNode current = classNodes.get(i);
 
                 result.addAll(current.getMethods().stream().filter(methodNode -> {
-                    return statics ? methodNode.isStatic() : !methodNode.isStatic();
+                    return matchesStatic(statics, methodNode::isStatic);
                 }).collect(Collectors.toList()));
 
                 if (current.isInterface()) {
