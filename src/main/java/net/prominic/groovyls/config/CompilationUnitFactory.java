@@ -22,11 +22,16 @@ package net.prominic.groovyls.config;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -41,6 +46,8 @@ import net.prominic.groovyls.util.FileContentsTracker;
 
 public class CompilationUnitFactory implements ICompilationUnitFactory {
 	private static final String FILE_EXTENSION_GROOVY = ".groovy";
+	// Gradle (build) and Eclipse/jdtls (bin) output folders
+	private static final Set<String> EXCLUDED_DIRECTORY_NAMES = new HashSet<>(Arrays.asList("bin", "build"));
 
 	private GroovyLSCompilationUnit compilationUnit;
 	private CompilerConfiguration config;
@@ -161,18 +168,32 @@ public class CompilationUnitFactory implements ICompilationUnitFactory {
 			FileContentsTracker fileContentsTracker, Set<URI> changedUris) {
 		try {
 			if (Files.exists(dirPath)) {
-				Files.walk(dirPath).forEach((filePath) -> {
-					if (!filePath.toString().endsWith(FILE_EXTENSION_GROOVY)) {
-						return;
+				Files.walkFileTree(dirPath, new SimpleFileVisitor<Path>() {
+					@Override
+					public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+						// build output folders hold copies of the sources, which
+						// would be compiled a second time as duplicate classes
+						if (!dir.equals(dirPath) && EXCLUDED_DIRECTORY_NAMES.contains(dir.getFileName().toString())) {
+							return FileVisitResult.SKIP_SUBTREE;
+						}
+						return FileVisitResult.CONTINUE;
 					}
-					URI fileURI = filePath.toUri();
-					if (!fileContentsTracker.isOpen(fileURI)) {
-						File file = filePath.toFile();
-						if (file.isFile()) {
-							if (changedUris == null || changedUris.contains(fileURI)) {
-								compilationUnit.addSource(file);
+
+					@Override
+					public FileVisitResult visitFile(Path filePath, BasicFileAttributes attrs) {
+						if (!filePath.toString().endsWith(FILE_EXTENSION_GROOVY)) {
+							return FileVisitResult.CONTINUE;
+						}
+						URI fileURI = filePath.toUri();
+						if (!fileContentsTracker.isOpen(fileURI)) {
+							File file = filePath.toFile();
+							if (file.isFile()) {
+								if (changedUris == null || changedUris.contains(fileURI)) {
+									compilationUnit.addSource(file);
+								}
 							}
 						}
+						return FileVisitResult.CONTINUE;
 					}
 				});
 			}
