@@ -53,6 +53,11 @@ import net.prominic.groovyls.compiler.ast.ASTNodeVisitor;
 import net.prominic.groovyls.util.GroovyLanguageServerUtils;
 
 public class GroovyASTUtils {
+    // the name of every ConstructorNode
+    private static final String CONSTRUCTOR_NAME = "<init>";
+    // not a valid Groovy identifier, so it never matches a definition's name
+    private static final String UNRESOLVABLE = "<unresolvable>";
+
     public static ASTNode getEnclosingNodeOfType(ASTNode offsetNode, Class<? extends ASTNode> nodeType,
             ASTNodeVisitor astVisitor) {
         ASTNode current = offsetNode;
@@ -139,10 +144,79 @@ public class GroovyASTUtils {
         if (definitionNode == null) {
             return Collections.emptyList();
         }
+        String definitionName = getDefinitionName(definitionNode);
         return ast.getNodes().stream().filter(otherNode -> {
+            if (definitionName != null) {
+                String referenceName = getReferenceName(otherNode, ast.getParent(otherNode));
+                if (referenceName != null && !referenceName.equals(definitionName)) {
+                    return false;
+                }
+            }
             ASTNode otherDefinition = getDefinition(otherNode, false, ast);
             return definitionNode.equals(otherDefinition) && node.getLineNumber() != -1 && node.getColumnNumber() != -1;
         }).collect(Collectors.toList());
+    }
+
+    /**
+     * The name any definition that getDefinition() can return is known by, or
+     * null when the definition is of a kind this pre-filter does not cover.
+     */
+    private static String getDefinitionName(ASTNode definitionNode) {
+        if (definitionNode instanceof ClassNode) {
+            return ((ClassNode) definitionNode).getName();
+        } else if (definitionNode instanceof MethodNode) {
+            return ((MethodNode) definitionNode).getName();
+        } else if (definitionNode instanceof Variable) {
+            return ((Variable) definitionNode).getName();
+        }
+        return null;
+    }
+
+    /**
+     * Cheaply predicts the name of the definition that getDefinition() would
+     * resolve this node to, without resolving types. It mirrors the branches of
+     * getDefinition(): a node can only resolve to a definition with this name.
+     * Returns UNRESOLVABLE when getDefinition() is known to return null, and
+     * null when the name cannot be predicted (the node must then be resolved).
+     */
+    private static String getReferenceName(ASTNode node, ASTNode parentNode) {
+        if (node instanceof ExpressionStatement) {
+            // getDefinition() unwraps the statement but keeps the statement's parent
+            return getReferenceName(((ExpressionStatement) node).getExpression(), parentNode);
+        }
+        if (node instanceof ClassNode) {
+            return ((ClassNode) node).getName();
+        } else if (node instanceof ConstructorCallExpression) {
+            return CONSTRUCTOR_NAME;
+        } else if (node instanceof DeclarationExpression) {
+            DeclarationExpression declExpression = (DeclarationExpression) node;
+            if (declExpression.isMultipleAssignmentDeclaration()) {
+                return UNRESOLVABLE;
+            }
+            ClassNode originType = declExpression.getVariableExpression().getOriginType();
+            return originType == null ? null : originType.getName();
+        } else if (node instanceof ClassExpression) {
+            ClassNode type = ((ClassExpression) node).getType();
+            return type == null ? null : type.getName();
+        } else if (node instanceof ImportNode) {
+            ClassNode type = ((ImportNode) node).getType();
+            return type == null ? null : type.getName();
+        } else if (node instanceof MethodNode) {
+            return ((MethodNode) node).getName();
+        } else if (node instanceof ConstantExpression) {
+            if (parentNode instanceof MethodCallExpression) {
+                return ((MethodCallExpression) parentNode).getMethod().getText();
+            } else if (parentNode instanceof PropertyExpression) {
+                return ((PropertyExpression) parentNode).getProperty().getText();
+            }
+            return UNRESOLVABLE;
+        } else if (node instanceof VariableExpression) {
+            Variable accessedVariable = ((VariableExpression) node).getAccessedVariable();
+            return accessedVariable instanceof ASTNode ? accessedVariable.getName() : UNRESOLVABLE;
+        } else if (node instanceof Variable) {
+            return ((Variable) node).getName();
+        }
+        return UNRESOLVABLE;
     }
 
     private static ClassNode tryToResolveOriginalClassNode(ClassNode node, boolean strict, ASTNodeVisitor ast) {
